@@ -30,6 +30,9 @@ MAX_PENDING_JOBS = 256
 class CalendarSource(TypedDict):
     calendar_entity_id: str
     raw_summary: str
+    # Legacy pending records without this binding are preserved but cannot
+    # match a newly verified source after upgrade.
+    calendar_registry_id: NotRequired[str]
 
 
 class Job(TypedDict):
@@ -321,9 +324,8 @@ class ActivityImageQueue:
     async def async_coverage_snapshot(self) -> CoverageSnapshot:
         """Return detached jobs and blocker sets for Coverage under the queue lock.
 
-        Call with the calendar lock held for coherent groups; the queue lock is
-        released before bounded cache lookups. Never call from the engine
-        authorizer, which runs under the generator lock.
+        Call with the calendar lock held for coherent groups and no cache lock.
+        Never call from the engine authorizer, which runs under the generator lock.
         """
         async with self._lock:
             return {
@@ -341,7 +343,10 @@ class ActivityImageQueue:
                         and isinstance(source.get("calendar_entity_id"), str)
                         and source["calendar_entity_id"].startswith("calendar.")
                         and isinstance(source.get("raw_summary"), str)
-                        and 1 <= len(source["raw_summary"]) <= 1024 for source in sources))
+                        and 1 <= len(source["raw_summary"]) <= 1024
+                        and ("calendar_registry_id" not in source or (
+                            isinstance(source["calendar_registry_id"], str)
+                            and bool(source["calendar_registry_id"]))) for source in sources))
 
     def _background(self, title: str) -> Job | None:
         key = normalize_title(title)
@@ -349,9 +354,9 @@ class ActivityImageQueue:
                      and normalize_title(job["title"]) == key
                      and job["state"] in {"pending", "running"}), None)
 
-    async def async_enqueue(self, titles: list[str], *, calendar_sources: list[CalendarSource] | None = None) -> list[str]:
+    async def async_enqueue(self, titles: list[str], *, calendar_sources: list[CalendarSource] | Callable[[], list[CalendarSource]] | None = None) -> list[str]:
         """Persist provenance before dispatch; public enqueueing stays independent."""
-        if calendar_sources is not None and not self._valid_sources(calendar_sources):
+        if isinstance(calendar_sources, list) and not self._valid_sources(calendar_sources):
             if not titles and calendar_sources == []:
                 return []
             raise ValueError("Calendar jobs require original verified raw-summary sources")
@@ -359,36 +364,64 @@ class ActivityImageQueue:
         async with self._mutation():
             if self._closed:
                 raise ValueError("Activity Images is unloading")
-            known = {normalize_title(t) for t in self._pending}
+            slots = {normalize_title(title): i for i, title in enumerate(self._pending)}
+            known = set(slots)
             known.update(normalize_title(job["title"]) for job in self._jobs if job["state"] in {"pending", "running", "review"})
             if self._current:
                 known.add(normalize_title(self._current))
+            candidates: dict[str, tuple[str, Job | None]] = {}
+            free_slots = MAX_PENDING_JOBS - len(self._pending)
             for value in titles[:64]:
-                if len(self._pending) + len(self._direct_tasks) >= MAX_PENDING_JOBS:
-                    break
                 if not isinstance(value, str):
                     continue
                 title = value.strip()
                 key = normalize_title(title)
                 if (
                     not title or len(title) > 255 or not key
-                    or key in known or key in self._failed or key in self._manual_blocked or key in self._retry_blocked
+                    or key in candidates or key in self._failed or key in self._manual_blocked or key in self._retry_blocked
                     or self.engine.cache.reserved(title)
                 ):
                     continue
+                previous = None
+                if key in known:
+                    previous = self._background(title) if calendar_sources is not None and key in slots else None
+                    if previous is None or previous["state"] != "pending" or previous.get("origin") != "calendar":
+                        continue
+                elif free_slots <= len(self._direct_tasks):
+                    continue
                 if await self.engine.cache.async_find(title):
                     continue
-                known.add(key)
+                candidates[key] = (title, previous)
+                if previous is None:
+                    free_slots -= 1
+
+            # Read live proof after the queue lock and all cache waits. A
+            # resolve-only join or a changed source can withdraw admission.
+            sources = calendar_sources() if callable(calendar_sources) else calendar_sources
+            if sources and (not self._valid_sources(sources) or any(not s.get("calendar_registry_id") for s in sources)):
+                raise ValueError("Calendar jobs require verified registry identities")
+            for key, (title, previous) in candidates.items():
+                matched = [s for s in sources or [] if normalize_title(s["raw_summary"]) == key]
+                if sources is not None and not matched:
+                    if callable(calendar_sources):
+                        continue
+                    raise ValueError("No verified calendar source for title")
+                if previous is not None:
+                    if all(s in previous.get("sources", []) for s in matched):
+                        continue
+                    # Retain the old receipt; never rebind a running attempt.
+                    self._set_state(previous, "cancelled", "Replaced by newly verified calendar demand before dispatch")
+                    self._pending[slots[key]] = title
+                else:
+                    if len(self._pending) + len(self._direct_tasks) >= MAX_PENDING_JOBS:
+                        continue
+                    self._pending.append(title)
                 accepted.append(title)
                 job = self._new_job(title, "background")
-                job["origin"] = "calendar" if calendar_sources is not None else "explicit"
-                if calendar_sources is not None:
-                    job["sources"] = [source.copy() for source in calendar_sources
-                                      if normalize_title(source["raw_summary"]) == key]
-                    if not job["sources"]:
-                        raise ValueError("No verified calendar source for title")
+                job["origin"] = "calendar" if sources is not None else "explicit"
+                if matched:
+                    job["sources"] = [source.copy() for source in matched]
                 self._jobs.append(job)
-                self._pending.append(title)
             if accepted:
                 await self._save()
         if accepted:

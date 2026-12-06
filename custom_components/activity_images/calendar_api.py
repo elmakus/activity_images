@@ -16,7 +16,7 @@ import probatio as p
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import CONF_CALENDARS, DOMAIN
-from .image_cache import ACTIVITY_IMAGE_PREFIX, asset_url, normalize_title
+from .image_cache import ACTIVITY_IMAGE_PREFIX, MappingConflict, asset_url, normalize_title
 from .settings import calendar_identity
 from .settings_schema import calendar_auto_ids
 
@@ -43,6 +43,8 @@ class CalendarDiscovery(TypedDict):
     name: str
     state: str
     available: bool
+    display_stale: bool
+    automatic_verified: bool
     monitor: bool
     auto_generate: bool
     configured: bool
@@ -65,6 +67,7 @@ class CoverageSource(TypedDict):
     name: str
     available: bool
     auto_generate: bool
+    automatic_verified: bool
     stale: bool
     count: int
 
@@ -134,7 +137,9 @@ def discover(calendar: ActivityCalendarAdapter) -> DiscoveryResult:
         else:
             registry_status = "registered"
         entities.append({"entity_id": entity_id, "name": name, "state": state.state if state else "missing",
-                         "available": available, "monitor": entity_id in selected,
+                         "available": available, "display_stale": calendar.display_stale(entity_id),
+                         "automatic_verified": calendar.automatic_calendar_verified(entity_id),
+                         "monitor": entity_id in selected,
                          "auto_generate": entity_id in automatic, "configured": entity_id in selected,
                          "registry_status": registry_status, "warning": warning})
     return {"entities": entities}
@@ -153,8 +158,6 @@ async def coverage(runtime: ActivityImagesRuntime, *, query: str = "", filter: s
     async with adapter._lock:
         if adapter._closed:
             raise ValueError("Activity Images is unloading")
-        entities = discover(adapter)["entities"]
-        by_entity = {entity["entity_id"]: entity for entity in entities}
         selected = set(cast(Iterable[str], adapter.settings.get(CONF_CALENDARS) or ()))
         groups: dict[str, list[CoverageOccurrence]] = {raw: [] for raw in adapter.ignored_titles}
         # Display projection only; authority stays in automatic_sources().
@@ -164,20 +167,32 @@ async def coverage(runtime: ActivityImagesRuntime, *, query: str = "", filter: s
                     groups.setdefault(event["raw_summary"], []).append({
                         "calendar_entity_id": entity, "start": event.get("start"), "end": event.get("end"),
                     })
+        async with cache._write_lock:
+            urls = {title: await cache.async_find(title, touch=False, prune=False)
+                    for title in dict.fromkeys(raw.strip() for raw in groups)}
+            cache_generation = cache._save_generation
         snapshot = await queue.async_coverage_snapshot()
+        if cache._write_lock.locked() or cache._save_generation != cache_generation:
+            raise MappingConflict("Images changed during Coverage lookup; refresh to see current eligibility")
+        # HA state and registry changes do not take the adapter lock. Project
+        # every source status from the same instant, after the last I/O wait.
+        entities = discover(adapter)["entities"]
+        by_entity = {entity["entity_id"]: entity for entity in entities}
         jobs = snapshot["jobs"]
         failures = snapshot["failed"] | snapshot["retry_blocked"]
-        blocked = failures | snapshot["manual_blocked"]
+        blocked = failures | snapshot["manual_blocked"] | {
+            normalize_title(job["title"]) for job in jobs if job["state"] in {"pending", "running", "review"}
+        }
         manual_blocks = snapshot["manual_blocks"]
         scan = adapter.status()
-        automatic = adapter.automatic_sources()
+        automatic = {source["raw_summary"] for source in adapter.automatic_sources()}
         inventory_titles = library._titles(cache.entries())
         resolved: dict[str, tuple[LibraryItem | None, str, str]] = {}
         items: list[CoverageItem] = []
         for raw, occurrences in groups.items():
             title, key = raw.strip(), normalize_title(raw)
             if title not in resolved:
-                url = await cache.async_find(title, touch=False, prune=False)
+                url = urls[title]
                 image = None
                 if url and url.startswith(ACTIVITY_IMAGE_PREFIX) and not cache.reserved(title, url):
                     image_id = library.image_id(unquote(asset_url(url).rsplit("/", 1)[-1]))
@@ -185,7 +200,7 @@ async def coverage(runtime: ActivityImagesRuntime, *, query: str = "", filter: s
                     if asset and asset_url(url) == ACTIVITY_IMAGE_PREFIX + quote(asset["filename"], safe=""):
                         image = library._item(image_id, inventory_titles)
                 resolution = "normalized" if image and asset_url(cache.exact(title) or "") == asset_url(url or "") else "fuzzy" if image else "none"
-                status = "available" if image else "unknown" if scan["stale"] or url or cache.reserved(title) else "missing"
+                status = "available" if image else "unknown" if url or cache.reserved(title) else "missing"
                 resolved[title] = (image, resolution, status)
             image, resolution, image_status = resolved[title]
             job = next((job for job in reversed(jobs) if normalize_title(job["title"]) == key), None)
@@ -203,8 +218,12 @@ async def coverage(runtime: ActivityImagesRuntime, *, query: str = "", filter: s
             for entity in sorted({event["calendar_entity_id"] for event in occurrences}):
                 info = by_entity[entity]
                 sources.append({"entity_id": entity, "name": info["name"], "available": info["available"],
-                                "auto_generate": info["auto_generate"], "stale": adapter.display_stale(entity),
+                                "auto_generate": info["auto_generate"],
+                                "automatic_verified": info["automatic_verified"],
+                                "stale": info["display_stale"],
                                 "count": sum(event["calendar_entity_id"] == entity for event in occurrences)})
+            if image_status == "missing" and (all(source["stale"] for source in sources) if sources else scan["stale"]):
+                image_status = "unknown"
             items.append({"raw_summary": raw, "title": title, "ignored": raw in adapter.ignored_titles,
                           "scheduled": bool(occurrences), "occurrence_count": len(occurrences),
                           "calendars": sources, "occurrences": occurrences,
@@ -212,8 +231,8 @@ async def coverage(runtime: ActivityImagesRuntime, *, query: str = "", filter: s
                           "job_status": job_status, "job_id": job["id"] if job else None,
                           "job_error": job.get("error") if job else None,
                           "manual_block": manual_block,
-                          "eligible_for_auto": image_status == "missing" and key not in blocked
-                          and any(source["raw_summary"] == raw for source in automatic)})
+                          "eligible_for_auto": image_status == "missing" and bool(key) and key not in blocked
+                          and raw in automatic})
         revision = adapter.ignore_revision
     stats = {"titles": len(items), **dict.fromkeys(("missing", "available", "ignored", "queued", "failed"), 0)}
 

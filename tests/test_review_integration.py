@@ -1,6 +1,6 @@
 """Integration of the three review lanes (fake HA, no paid calls).
 
-Locks only the intersections: restored-auto still needs a full scan, Coverage
+Locks only the intersections: restored-auto still needs a verified source, Coverage
 combines manual reasons with partial stale flags, an own provider is never
 sent from any queue path, refresh uses the per-calendar service shape, sticky
 unknown survives history/settings changes, and the sensor/Card Pro shape stays.
@@ -32,7 +32,7 @@ def own_wrapper(ha, entity_id, entry_id):
 
 
 @pytest.mark.asyncio
-async def test_restored_auto_still_needs_full_complete_scan(ha, configured, monkeypatch):
+async def test_restored_auto_still_needs_verified_source(ha, configured, monkeypatch):
     events = {
         "calendar.school": {"events": [{"summary": "Restore Target"}]},
         "calendar.work": {"events": [{"summary": "Work Only"}]},
@@ -63,8 +63,11 @@ async def test_restored_auto_still_needs_full_complete_scan(ha, configured, monk
     result = await adapter.async_refresh()
     assert result["complete"] is False
     assert adapter.display_titles_map()["calendar.school"] == ["Restore Target"]
-    assert adapter.automatic_sources() == [] and queue._pending == []
+    assert {s["calendar_entity_id"] for s in adapter.automatic_sources()} == {"calendar.school"}
+    assert queue._pending == ["Restore Target"]
     assert len(ha.services.calls) == 1
+    await queue._run()
+    assert len(ha.services.calls) == 2
     # The failed scan scheduled production backoff; consume it before rescanning.
     if adapter._retry_cancel is not None:
         adapter._retry_cancel()
@@ -75,7 +78,7 @@ async def test_restored_auto_still_needs_full_complete_scan(ha, configured, monk
 
     ha.services.async_register("calendar", "get_events", healthy)
     await adapter.async_refresh()
-    assert queue._pending == ["Restore Target"]
+    assert queue._pending == []
     await queue._run()
     assert len(ha.services.calls) == 2
     await adapter.async_shutdown()

@@ -426,6 +426,8 @@ async def test_cleanup_failure_observable_zero_paid_retry_and_restart(ha, config
     await settled(fresh)
     assert fresh.operations()[0]["state"] == "cleanup_failed"  # Explicit retry, not failed-cleanup GC.
     retry = await fresh.async_retry_plan(operation["id"])
+    engine.settings[behavior.const_module.CONF_CALENDARS] = ["calendar.unavailable"]
+    assert fresh._demand_error()  # No complete scan for the new selection; cleanup was already committed.
     await fresh.async_retry(operation["id"], retry["token"], True)
     await settled(fresh)
     assert fresh.operations()[0]["state"] == "done" and not list((ha.base / ".storage/activity_images_deletions").iterdir())
@@ -1228,3 +1230,144 @@ async def test_display_absence_never_means_no_consumers_for_deletion(ha, configu
         await deletions.async_delete(plan["token"], False, True)
     assert not ha.services.calls
     await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["malformed", "child_cancelled"])
+async def test_source_failure_at_mapping_commit_retains_original(ha, configured, monkeypatch, failure):
+    events = {"calendar.school": {"events": []}, "calendar.work": {"events": []}}
+    adapter, queue, _ = behavior._calendar_test_setup(
+        ha, configured, monkeypatch, events, enabled=True, calendars=tuple(events))
+    cache = configured[0]
+    path = picture(ha, "historical.png")
+    original = path.read_bytes()
+    await cache.async_remember("Preserved alias", "/local/activity_images/historical.png")
+    before = cache.entries()
+    deletions = ActivityImageDeletions(ha, ActivityImageLibrary(ha, cache), queue, adapter)
+    monkeypatch.setattr(deletions, "_kick", lambda: None)
+    plan, _ = await select(deletions, [path.name])
+    assert plan["items"][0]["safe_without_regeneration"]
+    commit = cache.async_commit_deletion
+
+    async def live_service_fails(*args):
+        async def failing(call):
+            entity, = call.data["entity_id"]
+            if entity == "calendar.work":
+                if failure == "child_cancelled":
+                    raise asyncio.CancelledError
+                return {entity: {"events": "invalid"}}
+            return {entity: events[entity]}
+
+        ha.services.async_register("calendar", "get_events", failing)
+        return await commit(*args)
+
+    monkeypatch.setattr(cache, "async_commit_deletion", live_service_fails)
+    await deletions._run()
+    assert deletions.operations()[0]["state"] == "failed"
+    blocked = await deletions.async_plan([deletions.library.image_id(path.name)])
+    assert blocked["items"][0]["blocked_reason"]
+    assert path.read_bytes() == original and cache.entries() == before
+    assert not cache._tombstones and not queue._pending and not ha.services.calls
+    await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["initial-plan", "retry-plan", "retry-confirm"])
+async def test_all_plan_items_blocked_if_calendar_drops_during_last_file_check(ha, configured, monkeypatch, phase):
+    events = {"calendar.school": {"events": []}}
+    adapter, queue, _ = behavior._calendar_test_setup(ha, configured, monkeypatch, events)
+    cache = configured[0]
+    paths = [picture(ha, name) for name in ("one.png", "two.png")]
+    before = [p.read_bytes() for p in paths]
+    await cache.async_remember("Old link", "/local/activity_images/one.png")
+    mappings = cache.entries()
+    deletions = ActivityImageDeletions(ha, ActivityImageLibrary(ha, cache), queue, adapter)
+    if phase != "initial-plan":
+        monkeypatch.setattr(deletions, "_kick", lambda: None)
+        _, operation = await select(deletions, [p.name for p in paths])
+        await deletions.async_setup()  # Recovery marks the two precommit items interrupted.
+    if phase == "retry-confirm":
+        retry_plan = await deletions.async_retry_plan(operation["id"])
+        assert all(not item["blocked_reason"] for item in retry_plan["items"])
+        interrupted = deepcopy(deletions._operation(operation["id"]))
+        assert interrupted["state"] == "interrupted"
+    executor = ha.async_add_executor_job
+    checks = []
+
+    async def unavailable_at_last_snapshot(fn, *args):
+        result = await executor(fn, *args)
+        if fn is deletion_files.snapshot:
+            checks.append(result)
+            if len(checks) == len(paths):
+                ha._states["calendar.school"].state = "unavailable"
+        return result
+
+    monkeypatch.setattr(ha, "async_add_executor_job", unavailable_at_last_snapshot)
+    if phase == "retry-confirm":
+        with pytest.raises(MappingConflict):
+            await deletions.async_retry(operation["id"], retry_plan["token"], True)
+        assert deletions._operation(operation["id"]) == interrupted
+        assert not deletions._get_plan(retry_plan["token"]).get("consumed")
+    else:
+        if phase == "retry-plan":
+            plan = await deletions.async_retry_plan(operation["id"])
+        else:
+            plan = await deletions.async_plan([deletions.library.image_id(p.name) for p in paths])
+        assert all(item["blocked_reason"] and not item["safe_without_regeneration"] for item in plan["items"])
+    assert len(checks) == 2
+    assert not adapter.status()["complete"]
+    assert [p.read_bytes() for p in paths] == before and cache.entries() == mappings
+    assert not ha.services.calls
+    await adapter.async_shutdown()
+    await deletions.async_shutdown()
+    await queue.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace", [False, True], ids=["mapping-commit", "replacement-dispatch"])
+async def test_unlink_creating_a_fuzzy_consumer_invalidates_review(ha, configured, monkeypatch, replace):
+    title, alias = "Activity test", "Activity tests"
+    events = {"calendar.school": {"events": [{"summary": title}]}}
+    if replace:
+        events["calendar.school"]["events"].append({"summary": alias})
+    adapter, queue, _ = behavior._calendar_test_setup(ha, configured, monkeypatch, events)
+    monkeypatch.delattr(queue, "_kick")  # Exercise the actual replacement worker.
+    cache = configured[0]
+    original, exact = picture(ha, "old.png"), picture(ha, "exact.png")
+    before = original.read_bytes(), exact.read_bytes()
+    old_url, exact_url = "/local/activity_images/old.png", "/local/activity_images/exact.png"
+    await cache.async_link(alias, old_url)
+    await cache.async_link(title, exact_url)
+    deletions = ActivityImageDeletions(ha, ActivityImageLibrary(ha, cache), queue, adapter)
+    entered, release = asyncio.Event(), asyncio.Event()
+    reads = 0
+
+    async def get_events(_call):
+        nonlocal reads
+        reads += 1
+        if reads == 3:  # First worker read after plan and confirmation.
+            entered.set()
+            await release.wait()
+        return events
+
+    ha.services.async_register("calendar", "get_events", get_events)
+    try:
+        plan, operation = await select(deletions, [original.name], regenerate=replace)
+        assert plan["items"][0]["safe_without_regeneration"] is (not replace)
+        assert plan["items"][0]["needed_titles"] == ([alias] if replace else [])
+        await asyncio.wait_for(entered.wait(), 2)
+        assert not cache.reserved(title, exact_url)
+        await cache.async_unlink(title, exact_url)
+        assert await cache.async_find(title, touch=False, prune=False) == old_url
+        release.set()
+        await asyncio.wait_for(deletions._task, 3)
+        assert deletions._operation(operation["id"])["state"] == "failed"
+        assert (original.read_bytes(), exact.read_bytes()) == before
+        assert cache.exact(alias) == old_url and cache.exact(title) is None
+        assert await cache.async_find(title, touch=False, prune=False) == old_url
+        assert not cache._tombstones and not ha.services.calls
+    finally:
+        release.set()
+        await deletions.async_shutdown()
+        await adapter.async_shutdown()
+        await queue.async_shutdown()

@@ -659,10 +659,25 @@ class ActivityImageCache:
         await self._async_save()
         self.image_revision += 1
 
+    async def async_deletion_demand_matches(
+        self, demand: list[str], items: list[DeletionItem], read_live_demand: Callable[[], Awaitable[list[str]]],
+    ) -> bool:
+        """Under the cache write lock, check image consumers and then fresh calendar demand."""
+        resolved = {title: await self.async_find(title, touch=False, prune=False) for title in demand}
+        for item in items:
+            consumers = {normalize_title(title) for title, url in resolved.items()
+                         if url and asset_url(url) in item["urls"]}
+            if consumers != set(map(normalize_title, item["needed_titles"])):
+                return False
+        return await read_live_demand() == demand
+
     @_transaction
-    async def async_commit_deletion(self, operation_id: str, image_id: str) -> None:
+    async def async_commit_deletion(self, operation_id: str, image_id: str,
+                                    read_live_demand: Callable[[], Awaitable[list[str]]]) -> None:
         operation = deepcopy(self._deletions[operation_id])
         item = next(item for item in operation["items"] if item["id"] == image_id)
+        if not await self.async_deletion_demand_matches(operation["demand"], [item], read_live_demand):
+            raise MappingConflict("Calendar demand or image consumers changed; original files and mappings retained")
         current = {key: entry for key, entry in self._entries.items() if asset_url(entry["image_url"]) in item["urls"]}
         # Recency may legitimately change during reads; associations may not.
         if self.mapping_identity(current) != self.mapping_identity(item["mappings"]):

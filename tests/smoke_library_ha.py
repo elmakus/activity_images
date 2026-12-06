@@ -292,6 +292,7 @@ async def run():
     with tempfile.TemporaryDirectory(prefix="activity-library-smoke-") as directory:
         hass: Any = HomeAssistant(directory)
         await prepare_http(hass)
+        hass.set_state(CoreState.running)
         media_folder = Path(directory) / "media"
         media_folder.mkdir()
         hass.config.media_dirs = {"local":str(media_folder)}

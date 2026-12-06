@@ -213,8 +213,19 @@ export class ActivityImagesCoverage extends HTMLElement {
     parts.push(`automatic generation ${scan.automatic_generation ? "on" : "off"}`);
     this._scanLine.textContent = parts.join(" · ");
     if (scan.error) this._scanLine.append(element("div", String(scan.error), "error"));
-    if (!scan.complete) this._scanLine.append(element("div", "Coverage incomplete — the scan did not finish. Counts may be partial.", "error"));
-    else if (scan.stale) this._scanLine.append(element("div", "Coverage data may be stale — the last scan did not complete cleanly.", "muted"));
+    const monitored = this._entities.filter((entity) => entity.monitor);
+    if (Array.isArray(scan.calendars) && !scan.calendars.length && !monitored.length) {
+      this._scanLine.append(element("div", "No monitored calendars. Other deletion checks still apply.", "muted"));
+    } else if (!scan.complete || scan.stale) {
+      this._scanLine.append(element("div", "Coverage incomplete — permanent deletion blocked. Independently verified calendars may still authorize automatic generation.", "error"));
+    } else {
+      this._scanLine.append(element("div", "Global calendar demand verified for deletion checks.", "muted"));
+    }
+    for (const entry of monitored) {
+      const display = !entry.available ? "unavailable" : entry.display_stale ? "stale" : "fresh";
+      const automatic = !entry.auto_generate ? "off" : entry.automatic_verified ? "verified" : "blocked";
+      this._scanLine.append(element("div", `${entry.name || entry.entity_id} · Display: ${display} · Auto generation: ${automatic}`, "muted"));
+    }
   }
 
   _paintItems() {
@@ -246,11 +257,11 @@ export class ActivityImagesCoverage extends HTMLElement {
       card.append(meta);
       if (Array.isArray(item.calendars) && item.calendars.length) {
         const lines = item.calendars.map((entry) =>
-          `${entry.name || entry.entity_id} · ${entry.count} occurrence${entry.count === 1 ? "" : "s"}${entry.available ? "" : " · Calendar unavailable"}${entry.stale ? " · Stale — showing last known events" : ""}${entry.auto_generate ? " · auto" : ""}`);
+          `${entry.name || entry.entity_id} · ${entry.count} occurrence${entry.count === 1 ? "" : "s"}${entry.available ? "" : " · Calendar unavailable"}${entry.stale ? " · Stale — showing last known events" : ""}${entry.auto_generate ? entry.automatic_verified ? " · auto verified" : " · auto blocked" : ""}`);
         card.append(element("p", "Calendars: " + lines.join("; "), "muted"));
       }
       if (item.eligible_for_auto) {
-        card.append(element("p", "Eligible for automatic generation.", "muted"));
+        card.append(element("p", "Eligible on a normal automatic scan. Refresh coverage does not queue images.", "muted"));
       }
       if (item.job_status === "queued" || item.job_status === "running") {
         card.append(element("p", "Queued for generation — see Queue & history. Opening Coverage never requeues it.", "muted"));

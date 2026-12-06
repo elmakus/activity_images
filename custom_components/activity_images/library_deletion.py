@@ -231,8 +231,7 @@ class ActivityImageDeletions:
                     needed.setdefault(normalize_title(title), title)
             needed_titles = sorted(needed.values(), key=str.casefold)
             reserved_titles = sorted(set(mappings) | set(needed))
-            demand_error = self._demand_error()
-            reasons = [demand_error] if demand_error else []
+            reasons: list[str] = []
             reference = unquote(cast(str, self.queue.engine.settings.get(CONF_REFERENCE_MEDIA_ID) or ""))
             if any(filename in CANVAS_NORMALIZATION_EXCLUDED_FILES or filename in reference for filename in variants):
                 reasons.append("Shared style/reference asset is protected")
@@ -264,6 +263,12 @@ class ActivityImageDeletions:
                           "identity": file_identity, "mappings": mappings, "urls": urls,
                           "reserved_titles": reserved_titles,
                           "expected_titles": {key: entries[key]["image_url"] if key in entries else None for key in needed}})
+        # HA state and registry updates can occur during any item's file checks.
+        if demand_error := self._demand_error():
+            for item in items:
+                reason = item["blocked_reason"]
+                item["blocked_reason"] = f"{demand_error}; {reason}" if reason else demand_error
+                item["safe_without_regeneration"] = False
         return {"items": items, "demand": demand, "entries": entries,
                 "replacement_requests": sum(len(item["needed_titles"]) for item in items)}
 
@@ -409,6 +414,9 @@ class ActivityImageDeletions:
                     await self._validate_original(operation, item)
                 except (OSError, ValueError) as exc:
                     blocked[item["id"]] = str(exc)
+            if invalid_candidates and (demand_error := self._demand_error()):
+                for image_id in invalid_candidates:  # Only uncommitted items need live demand.
+                    blocked.setdefault(image_id, demand_error)
             count = sum(len(set(map(normalize_title, item["needed_titles"])) - (set(item["candidates"]) - set(invalid_candidates.get(item["id"], []))) - set(recoveries.get(item["id"], {})))
                         for item in operation["items"] if item["state"] not in {"done", "abandoned", "cleanup", "cleanup_failed"})
             token = uuid4().hex
@@ -447,20 +455,28 @@ class ActivityImageDeletions:
                 raise ValueError("Activity Images is unloading")
             if plan["blocked"]:
                 raise MappingConflict("Retry is blocked; original image or calendar demand changed")
+            retry_items = [item for item in operation["items"] if item["state"] in {"failed", "interrupted"}]
             async with self.cache._write_lock:
-                for item in operation["items"]:
-                    if item["state"] in {"failed", "interrupted"}:
-                        await self._validate_original(operation, item)
-                        invalid = await self._invalid_candidates(item)
-                        if sorted(invalid) != plan["invalid_candidates"].get(item["id"], []):
-                            raise MappingConflict("Replacement availability changed; review a new retry plan")
-                        recovered = await self._recoverable(item)
-                        if recovered != plan["recoveries"].get(item["id"], {}):
-                            raise MappingConflict("Retry candidate files changed; review a new retry plan")
-                        item["recoveries"] = recovered
-                        for key in invalid:
-                            item["candidates"].pop(key)
-                            item.get("candidate_identities", {}).pop(key, None)
+                for item in retry_items:
+                    await self._validate_original(operation, item)
+                    invalid = await self._invalid_candidates(item)
+                    if sorted(invalid) != plan["invalid_candidates"].get(item["id"], []):
+                        raise MappingConflict("Replacement availability changed; review a new retry plan")
+                    recovered = await self._recoverable(item)
+                    if recovered != plan["recoveries"].get(item["id"], {}):
+                        raise MappingConflict("Retry candidate files changed; review a new retry plan")
+                    item["recoveries"] = recovered
+                    for key in invalid:
+                        item["candidates"].pop(key)
+                        item.get("candidate_identities", {}).pop(key, None)
+                if retry_items:
+                    try:
+                        matches = await self.cache.async_deletion_demand_matches(
+                            operation["demand"], retry_items, self.calendar.async_read_live_demand)
+                    except GenerationSuppressed as exc:
+                        raise MappingConflict(str(exc)) from exc
+                    if not matches or self._demand_error():
+                        raise MappingConflict("Calendar demand or image consumers changed; review a new retry plan")
             superseded = [item["jobs"][key] for item in operation["items"]
                           for key in plan["invalid_candidates"].get(item["id"], []) if key in item["jobs"]]
             await self.queue.async_supersede_replacements_locked(superseded)
@@ -623,10 +639,11 @@ class ActivityImageDeletions:
                     and key not in item["candidates"])
         if not valid():
             raise GenerationSuppressed("Replacement authorization changed")
-        fresh = await self.calendar.async_read_live_demand()
-        if fresh != operation["demand"]:
-            raise GenerationSuppressed("Calendar demand changed; original files retained")
         await self._validate_original(operation, item)
+        async with self.cache._write_lock:
+            if not await self.cache.async_deletion_demand_matches(
+                    operation["demand"], [item], self.calendar.async_read_live_demand):
+                raise GenerationSuppressed("Calendar demand or image consumers changed; original files retained")
         if (not valid() or operation is not self._operation(context["operation_id"])):
             raise GenerationSuppressed("Replacement authorization changed while checking demand")
 
@@ -678,7 +695,7 @@ class ActivityImageDeletions:
                 raise MappingConflict("Persisted replacement changed; original image retained")
             for url in item["candidates"].values():
                 await self.library.async_url(self.library.image_id(unquote(asset_url(url).rsplit("/", 1)[-1])))
-            await self.cache.async_commit_deletion(operation_id, image_id)
+            await self.cache.async_commit_deletion(operation_id, image_id, self.calendar.async_read_live_demand)
         await self.calendar.async_reconcile()
 
     async def _cleanup(self, operation_id: str, image_id: str) -> None:

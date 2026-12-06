@@ -29,7 +29,7 @@ const item = (over = {}) => ({
 const missing = () => item();
 const available = () => item({raw_summary: "Run", title: "Run", occurrence_count: 1, image_status: "available", resolution: "normalized",
   image: {id: "img-1", title: "Run", image_url: "/api/activity_images/library/img-1/master", thumbnail_url: "/api/activity_images/library/img-1/thumbnail"}});
-const queuedItem = () => item({raw_summary: "Bike", title: "Bike", occurrence_count: 3, job_status: "queued", job_id: "job-1", eligible_for_auto: true});
+const queuedItem = () => item({raw_summary: "Bike", title: "Bike", occurrence_count: 3, job_status: "queued", job_id: "job-1"});
 const failedItem = () => item({raw_summary: "Yoga", title: "Yoga", occurrence_count: 1, job_status: "failed", job_id: "job-2"});
 
 async function coverageFixture(t, handler = () => undefined, options = {}) {
@@ -465,19 +465,38 @@ test("Scan calendar count handles the contracted array shape", async (t) => {
   assert.match(element.shadowRoot.textContent, /2 calendars/);
 });
 
+test("No monitored calendars is not a calendar refusal of permanent deletion", async (t) => {
+  const {element, requests} = await coverageFixture(t, () => coverage([], {
+    scan: {calendars: [], tracked_titles: 0, images: 0, automatic_generation: false, complete: false, stale: true},
+    entities: entities().map((source) => ({...source, monitor: false})),
+  }));
+  assert.match(element.shadowRoot.textContent, /No monitored calendars/);
+  assert.doesNotMatch(element.shadowRoot.textContent, /deletion blocked|demand verified/);
+  assert.deepEqual(requests.map((r) => r.type), ["activity_images/calendar/coverage"]);
+});
+
 test("Stale per-calendar rows stay visible with freshness distinct from eligibility", async (t) => {
   const stale = item({raw_summary: "Old", title: "Old", eligible_for_auto: false,
-    calendars: [{entity_id: "calendar.a", name: "Family", count: 1, available: false, auto_generate: false, stale: true}]});
-  const fresh = item({raw_summary: "New", title: "New", eligible_for_auto: false,
-    calendars: [{entity_id: "calendar.b", name: "Spouse", count: 1, available: true, auto_generate: true, stale: false}]});
+    calendars: [{entity_id: "calendar.a", name: "Family", count: 1, available: false,
+      auto_generate: true, automatic_verified: false, stale: true}]});
+  const fresh = item({raw_summary: "New", title: "New", eligible_for_auto: true,
+    calendars: [{entity_id: "calendar.b", name: "Spouse", count: 1, available: true, auto_generate: true, automatic_verified: true, stale: false}]});
   const {element} = await coverageFixture(t, () => coverage([stale, fresh], {
     scan: {calendars: 2, tracked_titles: 2, images: 0, last_scan: null, error: "work down", automatic_generation: true, complete: false, stale: true},
+    entities: entities().map((entry, index) => ({...entry, available: Boolean(index), display_stale: !index, auto_generate: true, automatic_verified: Boolean(index)})),
   }));
   const text = element.shadowRoot.textContent;
   assert.match(text, /Old/);
   assert.match(text, /Stale — showing last known events/);
   assert.match(text, /Coverage incomplete/);
   assert.doesNotMatch(cards(element)[1].textContent, /Stale/);
+  assert.match(text, /permanent deletion blocked/);
+  assert.match(text, /Family · Display: unavailable · Auto generation: blocked/);
+  assert.match(text, /Spouse · Display: fresh · Auto generation: verified/);
+  assert.match(cards(element)[0].textContent, /auto blocked/);
+  assert.match(cards(element)[1].textContent, /auto verified/);
+  assert.doesNotMatch(cards(element)[0].textContent, /Eligible/);
+  assert.match(cards(element)[1].textContent, /Eligible on a normal automatic scan/);
 });
 
 test("Manual blocks render explained reasons with Queue path and never mutate on view", async (t) => {

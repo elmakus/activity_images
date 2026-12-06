@@ -9,12 +9,13 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable, Iterable, Mapping
-from typing import NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 from contextlib import suppress
 from datetime import datetime, timedelta
 from functools import partial
 
 from homeassistant.core import CoreState, HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_state_change_event,
@@ -36,9 +37,11 @@ from .const import (
 from .engine import GenerationSuppressed
 from .image_cache import ActivityImageCache, MappingConflict, normalize_title
 from .image_queue import ActivityImageQueue, CalendarSource
-from .settings import calendar_identity
 from .settings_schema import calendar_auto_ids
 from .storage import async_drain, async_save_verified
+
+if TYPE_CHECKING:
+    from homeassistant.core import State
 
 _LOGGER = logging.getLogger(__name__)
 _RETRY_DELAYS = (5, 15, 30)
@@ -75,12 +78,34 @@ class Occurrence(TypedDict):
     end: NotRequired[str | None]
 
 
+type BoundState = tuple[State, er.RegistryEntry | None]
+
+
 class CalendarPresentation(TypedDict):
     titles: list[str]
     occurrences: list[Occurrence]
     last_ok: str | None
     last_error: str | None
     identity: str | None
+    state: NotRequired[BoundState]
+    verified: NotRequired[bool]
+
+
+def _limit_display(rows: dict[str, CalendarPresentation]) -> bool:
+    """Fit validated events first; return whether those alone exceeded the bound."""
+    kept: set[str] = set()
+    overflow = False
+    for row in sorted(rows.values(), key=lambda r: not r.get("verified", False)):
+        # Legacy snapshots can have resolution titles without any raw events.
+        raws = [event["raw_summary"] for event in row["occurrences"]] or row["titles"]
+        for raw in raws:
+            if len(kept) < MAX_TRACKED_TITLES:
+                kept.add(raw)
+            elif raw not in kept and row.get("verified"):
+                overflow = True
+        row["titles"] = list(dict.fromkeys(raw.strip() for raw in raws if raw in kept))
+        row["occurrences"] = [event for event in row["occurrences"] if event["raw_summary"] in kept]
+    return overflow
 
 
 class CalendarStatus(TypedDict):
@@ -131,9 +156,10 @@ class ActivityCalendarAdapter:
         self.calendar_titles: dict[str, list[str]] = {}
         self.raw_occurrences: dict[str, list[Occurrence]] = {}
         self.calendar_identities: dict[str, str | None] = {}
-        # Bounded in-memory presentation only: per-calendar titles/occurrences plus
-        # last_ok/last_error/identity. Never authorizes paid work or deletion.
+        # Presentation can contain stale, restored or truncated data. Only live
+        # rows with a separately verified State object may authorize paid work.
         self._presentation: dict[str, CalendarPresentation] = {}
+        self._dispatch_allowed = False
         self._fetch_tasks: set[asyncio.Task[object]] = set()
         self.ignored_titles: frozenset[str] = frozenset()
         self.ignore_revision = 0
@@ -228,42 +254,88 @@ class ActivityCalendarAdapter:
         bindings = self.settings.get(CALENDAR_BINDINGS, {})
         return bindings if isinstance(bindings, dict) else {}
 
+    def _bound_state(self, entity: str, bindings: dict[str, str | None]) -> BoundState | None:
+        entry = er.async_get(self.hass).async_get(entity)
+        if (entity not in bindings or bindings[entity] != (entry.id if entry else None)
+                or (entry is not None and entry.disabled_by is not None)):
+            return None
+        state = self.hass.states.get(entity)
+        return (state, entry) if state and state.state not in ("unknown", "unavailable") else None
+
+    def _still_current(self, entity: str, before: BoundState | None) -> bool:
+        current = self._bound_state(entity, self._policy_bindings())
+        # HA replaces State and RegistryEntry on changes. Equal values after
+        # recovery, including a disable/enable cycle, are not proof of continuity.
+        return (before is not None and current is not None
+                and before[0] is current[0] and before[1] is current[1])
+
+    def invalidate_auto_sources(self, entities: set[str]) -> None:
+        for entity in entities:
+            if live := self._presentation.get(entity):
+                live["verified"] = False
+
     def coverage_stale(self) -> bool:
-        if self._closed or self.last_error or self._verified_config != self._current_config() or not self.last_scan:
+        if (self._closed or self._scan_in_progress or self.last_error
+                or self._verified_config != self._current_config() or not self.last_scan):
             return True
         scanned = datetime.fromisoformat(self.last_scan)
         if dt_util.now() - scanned > timedelta(minutes=CALENDAR_SCAN_MINUTES + 1):
             return True
-        bindings = self._policy_bindings()
-        return any((state := self.hass.states.get(entity)) is None
-                   or state.state in ("unknown", "unavailable")
-                   or entity not in bindings
-                   or self.calendar_identities.get(entity) != bindings[entity]
-                   or bindings[entity] != calendar_identity(self.hass, entity)
-                   for entity in self.calendars)
+        return any(self.display_stale(entity) for entity in self.calendars)
+
+    def automatic_calendar_verified(self, entity: str) -> bool:
+        """Require current independent live proof, never a restored display row."""
+        if (self._closed or self.hass.state is not CoreState.running or not self._ignores_loaded
+                or self._generation_suppressed or self._scan_in_progress
+                or entity not in calendar_auto_ids(self.settings)):
+            return False
+        live = self._presentation.get(entity)
+        return (live is not None and live.get("verified", False) and live["identity"] is not None
+                and not self.display_stale(entity))
 
     def automatic_sources(self, title: str | None = None) -> list[CalendarSource]:
         """Read current authorization without taking calendar after generator/queue."""
-        if (not self._ignores_loaded or self._generation_suppressed or self._scan_in_progress
-                or self._demand_truncated or self.coverage_stale()):
-            return []
-        selected = set(cast(Iterable[str], self.settings.get(CONF_CALENDARS) or ()))
-        automatic = set(calendar_auto_ids(self.settings)) & selected
-        demands = dict.fromkeys((entity, event["raw_summary"])
-                                for entity, events in self.raw_occurrences.items() if entity in automatic
-                                and self.calendar_identities.get(entity) is not None
-                                for event in events if event["raw_summary"] not in self.ignored_titles
-                                and (title is None or normalize_title(event["raw_summary"]) == normalize_title(title)))
-        return [{"calendar_entity_id": entity, "raw_summary": raw} for entity, raw in demands]
+        key = normalize_title(title) if title is not None else None
+        sources: list[CalendarSource] = []
+        for entity in self.calendars:
+            if not self.automatic_calendar_verified(entity):
+                continue
+            live = self._presentation[entity]
+            identity = live["identity"]
+            if identity is None:
+                continue
+            raws = dict.fromkeys(event["raw_summary"] for event in live["occurrences"]
+                                 if event["raw_summary"] not in self.ignored_titles
+                                 and (key is None or normalize_title(event["raw_summary"]) == key))
+            sources.extend({"calendar_entity_id": entity, "raw_summary": raw,
+                            "calendar_registry_id": identity} for raw in raws)
+        return sources
+
+    async def _async_enqueue_verified_missing(self, images: dict[str, str], *, allow_generation: bool) -> None:
+        if not allow_generation or self._generation_suppressed:
+            return
+        sources = self.automatic_sources()
+        missing = list(dict.fromkeys(source["raw_summary"].strip() for source in sources
+                                     if source["raw_summary"].strip() not in images))
+        if missing:
+            await self.queue.async_enqueue(missing, calendar_sources=self.automatic_sources)
+        # A resolve-only scan (including a late join) cannot revive old pending work.
+        self._dispatch_allowed = not self._generation_suppressed
 
     async def async_authorize_generation(self, title: str, sources: list[CalendarSource]) -> None:
         """Recheck after cache I/O, immediately before each new paid invocation."""
-        if not any(source in self.automatic_sources(title) for source in sources):
-            raise GenerationSuppressed("Calendar automatic generation is no longer authorized or needs a fresh complete scan")
-        cached = await self.cache.async_find(title, touch=False, prune=False)
+        def authorized() -> bool:
+            current = self.automatic_sources(title) if self._dispatch_allowed else []
+            return any(source in current for source in sources)
+
+        if not authorized():
+            raise GenerationSuppressed("Calendar automatic generation is no longer authorized or needs a fresh verified source")
+        # An unlink can be visible in memory before its Store write rolls back.
+        async with self.cache._write_lock:
+            cached = await self.cache.async_find(title, touch=False, prune=False)
         if cached or self.cache.reserved(title):
             raise GenerationSuppressed("An existing image or deletion reservation prevents automatic generation")
-        if not any(source in self.automatic_sources(title) for source in sources):
+        if not authorized():
             raise GenerationSuppressed("Calendar authorization changed while waiting")
 
     def _snapshot(self) -> CalendarSnapshot:
@@ -308,17 +380,17 @@ class ActivityCalendarAdapter:
         return result
 
     def display_stale(self, entity_id: str) -> bool:
-        """Per-row freshness; global complete/stale remain the authority."""
+        """Per-row display freshness; global complete/stale gate deletion."""
         live = self._presentation.get(entity_id)
         if live is None or live.get("last_error") or not live.get("last_ok"):
             return True
-        # A source that dropped or was replaced after a good scan is stale now,
-        # not only after the next scan runs. Display-only; authority unchanged.
-        state = self.hass.states.get(entity_id)
-        if state is None or state.state in ("unknown", "unavailable"):
+        selected, days = self._current_config()
+        if entity_id not in selected or days != self.lookahead_days:
             return True
+        # A source that dropped or was replaced after a good scan is stale now,
+        # not only after the next scan runs.
         bindings = self._policy_bindings()
-        if entity_id not in bindings or bindings[entity_id] != calendar_identity(self.hass, entity_id):
+        if live["identity"] != bindings.get(entity_id) or not self._still_current(entity_id, live.get("state")):
             return True
         try:
             scanned = datetime.fromisoformat(cast(str, live["last_ok"]))
@@ -373,13 +445,14 @@ class ActivityCalendarAdapter:
         self._schedule_scan(allow_generation=allow_generation)
 
     @callback
-    def _scan_failed(self, exc: Exception, *, allow_generation: bool) -> None:
+    def _scan_failed(self, exc: Exception, *, allow_generation: bool, keep_rescan: bool = False) -> None:
         self.last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
-        self._rescan_needed = False
+        if not keep_rescan or self._scan_unavailable:
+            self._rescan_needed = False
         if not self._scan_unavailable:
             _LOGGER.warning("Unable to refresh Activity Images calendars (%s); retaining cached images", type(exc).__name__)
             self._scan_unavailable = True
-        if self._retry_count < len(_RETRY_DELAYS):
+        if not self._rescan_needed and self._retry_cancel is None and self._retry_count < len(_RETRY_DELAYS):
             delay = _RETRY_DELAYS[self._retry_count]
             self._retry_count += 1
             self._retry_cancel = async_call_later(self.hass, delay, partial(
@@ -494,6 +567,7 @@ class ActivityCalendarAdapter:
                 self.last_scan = None
                 self.last_error = None
                 self._verified_config = None
+                self._dispatch_allowed = False
                 self._demand_truncated = False
                 if lookahead_changed:
                     for data in self._presentation.values():
@@ -584,13 +658,12 @@ class ActivityCalendarAdapter:
         config = self._current_config()
         calendars, days = config
         bindings = dict(self._policy_bindings())
+        states = {entity: self._bound_state(entity, bindings) for entity in calendars}
 
         def verified() -> bool:
             return (not self._closed and self.hass.state is CoreState.running
                     and config == self._current_config() and bindings == self._policy_bindings()
-                    and all(entity in bindings and bindings[entity] == calendar_identity(self.hass, entity)
-                            and (state := self.hass.states.get(entity)) is not None
-                            and state.state not in ("unknown", "unavailable") for entity in calendars))
+                    and all(self._still_current(entity, state) for entity, state in states.items()))
 
         if not verified():
             raise GenerationSuppressed("Calendar demand is unavailable or changed")
@@ -604,8 +677,6 @@ class ActivityCalendarAdapter:
         titles: set[str] = set()
         raw_titles: set[str] = set()
         for entity, response in zip(calendars, results, strict=True):
-            if isinstance(response, asyncio.CancelledError):
-                raise response
             payload = response.get(entity) if isinstance(response, dict) else None
             events = payload.get("events") if isinstance(payload, dict) else None
             if not isinstance(events, list) or len(events) > 512:
@@ -635,30 +706,28 @@ class ActivityCalendarAdapter:
             now = dt_util.now()
             end = now + timedelta(days=self.lookahead_days)
             self._scan_in_progress = True
+            self._dispatch_allowed = False
             try:
                 await self._try_load_ignores_locked()
                 bindings = dict(self._policy_bindings())
                 start_iso = now.isoformat()
                 end_iso = end.isoformat()
                 fetch_errors: dict[str, Exception] = {}
+                changed_during_fetch: set[str] = set()
                 fetch_results: dict[str, object] = {}
+                fetched_states: dict[str, BoundState] = {}
                 if not self.hass.services.has_service("calendar", "get_events"):
                     for entity in self.calendars:
                         fetch_errors[entity] = ValueError("calendar.get_events is not ready")
                 else:
-                    fetch_entities: list[str] = []
                     for entity in self.calendars:
-                        state = self.hass.states.get(entity)
-                        if state is None or state.state in ("unknown", "unavailable"):
-                            fetch_errors[entity] = ValueError(f"Calendar is not ready: {entity}")
+                        state = self._bound_state(entity, bindings)
+                        if state is None:
+                            fetch_errors[entity] = ValueError(f"Calendar is not ready or registry identity changed: {entity}")
                             continue
-                        identity = calendar_identity(self.hass, entity)
-                        if entity not in bindings or bindings[entity] != identity:
-                            fetch_errors[entity] = ValueError(f"Calendar identity is unverified or changed: {entity}. Remove, save, and explicitly reselect the calendar")
-                            continue
-                        fetch_entities.append(entity)
-                    if fetch_entities:
-                        task_list = [self.hass.async_create_task(self._fetch_calendar(entity, start_iso, end_iso)) for entity in fetch_entities]
+                        fetched_states[entity] = state
+                    if fetched_states:
+                        task_list = [self.hass.async_create_task(self._fetch_calendar(entity, start_iso, end_iso)) for entity in fetched_states]
                         self._fetch_tasks.update(task_list)
                         try:
                             gathered = await asyncio.gather(*task_list, return_exceptions=True)
@@ -670,150 +739,63 @@ class ActivityCalendarAdapter:
                             raise
                         finally:
                             self._fetch_tasks.difference_update(task_list)
-                        for entity, result in zip(fetch_entities, gathered, strict=True):
+                        for entity, result in zip(fetched_states, gathered, strict=True):
                             if isinstance(result, asyncio.CancelledError):
-                                raise result
-                            if isinstance(result, Exception):
+                                # A cancelled gather raises above; a cancelled result belongs to this source.
+                                fetch_errors[entity] = ValueError(f"Calendar read cancelled: {entity}")
+                            elif isinstance(result, Exception):
                                 fetch_errors[entity] = result
+                            elif not self._still_current(entity, fetched_states[entity]):
+                                changed_during_fetch.add(entity)
+                                fetch_errors[entity] = ValueError(f"Calendar changed during fetch: {entity}")
                             else:
                                 fetch_results[entity] = result
                 if self._closed:
                     return self.status()
-                events_by_entity: dict[str, list[object]] = {}
-                for entity in self.calendars:
-                    if entity in fetch_errors:
-                        continue
-                    response = fetch_results.get(entity)
-                    if not isinstance(response, dict):
-                        fetch_errors[entity] = ValueError("calendar.get_events did not return a calendar mapping")
-                        continue
-                    if entity not in response:
-                        fetch_errors[entity] = ValueError(f"No calendar event data returned for {entity}")
-                        continue
-                    payload = response[entity]
-                    if not isinstance(payload, dict):
-                        fetch_errors[entity] = ValueError(f"Invalid event response for {entity}")
-                        continue
-                    events = payload.get("events")
-                    if not isinstance(events, list):
-                        fetch_errors[entity] = ValueError(f"Invalid event response for {entity}")
-                        continue
-                    events_by_entity[entity] = events
-                parsed: dict[str, list[str]] = {}
-                occurrences: dict[str, list[Occurrence]] = {}
-                seen: set[str] = set()
-                raw_seen: set[str] = set()
+                rows: dict[str, CalendarPresentation] = {}
                 truncated = False
-                if fetch_errors:
-                    for entity in fetch_errors:
-                        live = self._presentation.get(entity)
-                        if live is not None:
-                            seen.update(title for title in live.get("titles", []) if isinstance(title, str))
-                            for event in live.get("occurrences", []):
-                                raw = event.get("raw_summary") if isinstance(event, dict) else None
-                                if isinstance(raw, str):
-                                    raw_seen.add(raw)
-                        else:
-                            seen.update(title for title in self.calendar_titles.get(entity, []) if isinstance(title, str))
-                            for event in self.raw_occurrences.get(entity, []):
-                                raw = event.get("raw_summary") if isinstance(event, dict) else None
-                                if isinstance(raw, str):
-                                    raw_seen.add(raw)
                 for entity in self.calendars:
-                    if entity in fetch_errors:
-                        continue
-                    events = events_by_entity[entity]
-                    if len(events) > 512:
-                        truncated = True
-                    titles: list[str] = []
-                    occurrences[entity] = []
-                    for raw_event in events[:512]:
+                    response = fetch_results.get(entity)
+                    if entity not in fetch_errors:
                         try:
-                            summary = event_summary(raw_event)
-                        except ValueError:
-                            truncated = True
+                            if not isinstance(response, dict):
+                                raise ValueError("calendar.get_events did not return a calendar mapping")
+                            if entity not in response:
+                                raise ValueError(f"No calendar event data returned for {entity}")
+                            payload = response[entity]
+                            events = payload.get("events") if isinstance(payload, dict) else None
+                            if not isinstance(events, list):
+                                raise ValueError(f"Invalid event response for {entity}")
+                            records: list[Occurrence] = []
+                            for event in events[:512]:
+                                if summary := event_summary(event):
+                                    records.append({
+                                        "raw_summary": summary[0],
+                                        "start": event.get("start") if isinstance(event.get("start"), str) else None,
+                                        "end": event.get("end") if isinstance(event.get("end"), str) else None,
+                                    })
+                            truncated |= len(events) > 512
+                            rows[entity] = {"titles": [], "occurrences": records, "last_ok": start_iso,
+                                            "last_error": None, "identity": bindings[entity],
+                                            "state": fetched_states[entity], "verified": len(events) <= 512}
                             continue
-                        if summary is None:
-                            continue
-                        # Ignore identity is the untouched HA string, never this resolution title.
-                        raw_summary, title = summary
-                        if ((raw_summary not in raw_seen and len(raw_seen) >= MAX_TRACKED_TITLES)
-                                or (title not in seen and len(seen) >= MAX_TRACKED_TITLES)):
-                            truncated = True
-                            continue
-                        raw_seen.add(raw_summary)
-                        assert isinstance(raw_event, dict)  # event_summary already validates the input.
-                        occurrences[entity].append({
-                            "raw_summary": raw_summary,
-                            "start": raw_event.get("start") if isinstance(raw_event.get("start"), str) else None,
-                            "end": raw_event.get("end") if isinstance(raw_event.get("end"), str) else None,
-                        })
-                        if title not in titles:
-                            titles.append(title)
-                            seen.add(title)
-                    parsed[entity] = titles
-                if fetch_errors:
-                    # Partial display only: healthy fresh, failed retained, no persistence or paid work.
-                    display_wanted = list(dict.fromkeys(
-                        title for entity in self.calendars
-                        for title in (parsed.get(entity, []) if entity not in fetch_errors
-                                      else (self._presentation[entity].get("titles", [])
-                                            if entity in self._presentation
-                                            else self.calendar_titles.get(entity, [])))
-                    ))
-                    display_images: dict[str, str] = {}
-                    for title in display_wanted:
-                        if url := await self.cache.async_find(title, touch=False, prune=False):
-                            display_images[title] = url
-                    if self._closed:
-                        return self.status()
-                    for entity in self.calendars:
-                        if entity not in fetch_errors:
-                            self._presentation[entity] = {
-                                "titles": list(parsed.get(entity, [])),
-                                "occurrences": [event.copy() for event in occurrences.get(entity, [])],
-                                "last_ok": now.isoformat(),
-                                "last_error": None,
-                                "identity": bindings.get(entity),
-                            }
-                        else:
-                            previous = self._presentation.get(entity)
-                            if previous is None:
-                                previous_titles = list(self.calendar_titles.get(entity, []))
-                                previous_occurrences = [event.copy() for event in self.raw_occurrences.get(entity, [])]
-                                previous_ok = None
-                                previous_identity = None
-                            else:
-                                previous_titles = list(previous.get("titles", []))
-                                previous_occurrences = [event.copy() for event in previous.get("occurrences", [])]
-                                previous_ok = previous.get("last_ok")
-                                previous_identity = previous.get("identity")
-                            try:
-                                current_identity = calendar_identity(self.hass, entity)
-                            except Exception:
-                                current_identity = previous_identity
-                            exc = fetch_errors[entity]
-                            self._presentation[entity] = {
-                                "titles": previous_titles,
-                                "occurrences": previous_occurrences,
-                                "last_ok": previous_ok,
-                                "last_error": f"{type(exc).__name__}: {str(exc)[:200]}",
-                                "identity": current_identity,
-                            }
-                    self.images = display_images
-                    self.display_error = None
-                    if len(fetch_errors) == 1:
-                        self._scan_failed(next(iter(fetch_errors.values())), allow_generation=allow_generation)
-                    else:
-                        first_entity, first_exc = next(iter(fetch_errors.items()))
-                        self._scan_failed(ValueError(f"{len(fetch_errors)} calendars failed; first {first_entity}: {first_exc}"),
-                                          allow_generation=allow_generation)
-                    return self.status()
-
+                        except ValueError as exc:
+                            fetch_errors[entity] = exc
+                    previous = self._presentation.get(entity)
+                    error = fetch_errors[entity]
+                    rows[entity] = {
+                        "titles": previous["titles"] if previous else self.calendar_titles.get(entity, []),
+                        "occurrences": previous["occurrences"] if previous else self.raw_occurrences.get(entity, []),
+                        "last_ok": previous["last_ok"] if previous else None,
+                        "last_error": f"{type(error).__name__}: {str(error)[:200]}",
+                        "identity": previous["identity"] if previous else None,
+                    }
+                global_limit = _limit_display(rows)
+                parsed = {entity: row["titles"] for entity, row in rows.items()}
                 wanted = list(dict.fromkeys(
                     title for titles in parsed.values() for title in titles
                 ))
-                if self._generation_suppressed or not allow_generation:
+                if fetch_errors or self._generation_suppressed or not allow_generation:
                     images = {}
                     for title in wanted:
                         if url := await self.cache.async_find(title, touch=False, prune=False):
@@ -822,44 +804,50 @@ class ActivityCalendarAdapter:
                     images = await self.cache.async_find_many(wanted)
                 if self._closed:
                     return self.status()
-                snapshot: CalendarSnapshot = {**parsed, "_raw_occurrences": occurrences,
-                            "_calendar_registry_ids": bindings, "_coverage_version": 1}
-                self._snapshot_task = self.hass.async_create_task(async_save_verified(self.hass, self._store, snapshot))
-                await asyncio.shield(self._snapshot_task)
-                if self._closed:
-                    return self.status()
-                self._retry_count = 0
-                if self._scan_unavailable:
-                    _LOGGER.info("Activity Images calendar refresh recovered")
-                    self._scan_unavailable = False
-                self.calendar_titles = parsed
-                self.raw_occurrences = occurrences
-                self.calendar_identities = bindings
-                self._demand_truncated = truncated
-                self._verified_config = (self.calendars, self.lookahead_days)
-                for entity in self.calendars:
-                    self._presentation[entity] = {
-                        "titles": list(parsed.get(entity, [])),
-                        "occurrences": [event.copy() for event in occurrences.get(entity, [])],
-                        "last_ok": now.isoformat(),
-                        "last_error": None,
-                        "identity": bindings.get(entity),
-                    }
+                if fetch_errors:
+                    self._verified_config = None
+                else:
+                    occurrences = {entity: row["occurrences"] for entity, row in rows.items()}
+                    snapshot: CalendarSnapshot = {**parsed, "_raw_occurrences": occurrences,
+                                                  "_calendar_registry_ids": bindings, "_coverage_version": 1}
+                    self._snapshot_task = self.hass.async_create_task(async_save_verified(self.hass, self._store, snapshot))
+                    await asyncio.shield(self._snapshot_task)
+                    if self._closed:
+                        return self.status()
+                    self._retry_count = 0
+                    if self._scan_unavailable:
+                        _LOGGER.info("Activity Images calendar refresh recovered")
+                        self._scan_unavailable = False
+                    self.calendar_titles = parsed
+                    self.raw_occurrences = occurrences
+                    self.calendar_identities = bindings
+                    self._demand_truncated = truncated or global_limit
+                    self._verified_config = (self.calendars, self.lookahead_days)
+                    self.last_scan = start_iso
+                    self.last_error = None
+                automatic = calendar_auto_ids(self.settings)
+                for entity, row in rows.items():
+                    if global_limit or entity not in automatic:
+                        row["verified"] = False
+                self._presentation = rows
                 self.images = images
-                self.last_scan = now.isoformat()
-                self.last_error = None
                 self.display_error = None
                 self._scan_in_progress = False
-                self._notify()
-                if allow_generation and not self._closed and not self._generation_suppressed and not truncated:
-                    sources = self.automatic_sources()
-                    missing = list(dict.fromkeys(source["raw_summary"].strip() for source in sources
-                                                 if source["raw_summary"].strip() not in images))
-                    if missing:
-                        await self.queue.async_enqueue(missing, calendar_sources=sources)
+                await self._async_enqueue_verified_missing(images, allow_generation=allow_generation)
+                if fetch_errors:
+                    first_entity, error = next(iter(fetch_errors.items()))
+                    if len(fetch_errors) > 1:
+                        error = ValueError(f"{len(fetch_errors)} calendars failed; first {first_entity}: {error}")
+                    # A state-change listener may already have queued the fresh read.
+                    self._scan_failed(error, allow_generation=allow_generation,
+                                      keep_rescan=fetch_errors.keys() == changed_during_fetch)
+                else:
+                    self._notify()
             except asyncio.CancelledError:
+                self._dispatch_allowed = False
                 raise
             except Exception as exc:
+                self._dispatch_allowed = False
                 # Keep last successful map during outages, but mark display rows stale.
                 if not self._closed:
                     message = f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -924,6 +912,7 @@ class ActivityCalendarAdapter:
                 self._notify()
 
     def status(self) -> CalendarStatus:
+        stale = self.coverage_stale()
         return {
             "calendars": list(self.calendars),
             "tracked_titles": sum(len(items) for items in self.display_titles_map().values()),
@@ -932,8 +921,8 @@ class ActivityCalendarAdapter:
             "error": self.last_error or self._ignore_error or self.display_error,
             "ignore_error": self._ignore_error,
             "automatic_generation": bool(calendar_auto_ids(self.settings)),
-            "complete": not self._demand_truncated and not self.coverage_stale(),
-            "stale": self.coverage_stale(),
+            "complete": not self._demand_truncated and not stale,
+            "stale": stale,
         }
 
     async def async_shutdown(self) -> None:

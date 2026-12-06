@@ -156,7 +156,9 @@ async def test_queue_validation_and_lifecycle_prevent_dispatch(ha, configured, m
     with pytest.raises(ValueError, match="verified"):
         await queue.async_enqueue(["Unverified"], calendar_sources=[])
     with pytest.raises(ValueError, match="No verified"):
-        await queue.async_enqueue(["Different"], calendar_sources=[{"calendar_entity_id": "calendar.test", "raw_summary": "Another"}])
+        await queue.async_enqueue(["Different"], calendar_sources=[{
+            "calendar_entity_id": "calendar.test", "calendar_registry_id": ha.registry["calendar.test"].id,
+            "raw_summary": "Another"}])
     assert not queue._jobs
     picture(ha, "old.png")
     await cache.async_remember("Existing", "/local/activity_images/old.png")
@@ -173,6 +175,9 @@ async def test_queue_validation_and_lifecycle_prevent_dispatch(ha, configured, m
     with pytest.raises(ValueError, match="No failed legacy"):
         await queue.async_retry(title="Unknown")
     monkeypatch.setattr(behavior.queue_module, "MAX_PENDING_JOBS", 1)
+    await cache.async_remember("Beyond capacity", "/local/activity_images/absent.png")
+    assert await queue.async_enqueue(["Beyond capacity"]) == []
+    assert cache.exact("Beyond capacity") == "/local/activity_images/absent.png"
     with pytest.raises(ValueError, match="queue is full"):
         await queue.async_generate_direct("New")
     await queue.async_shutdown()

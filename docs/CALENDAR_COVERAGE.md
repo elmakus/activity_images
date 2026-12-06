@@ -47,6 +47,10 @@ Comparison uses Python string equality on `calendar.get_events`' original `summa
 | Public `generate_image`, explicit `resolve_images(enqueue_missing=true)`, original source API and Home Tasks wrapper | Existing explicit non-calendar contracts remain independent | Potentially paid when explicitly requested. |
 | Confirmed deletion replacement | Existing deletion authorization, reservations and journal | Potentially paid within the reviewed replacement plan. |
 
+Each monitored calendar is checked independently. A healthy, auto-enabled calendar can authorize a missing title while another calendar fails. A valid empty response verifies the source but supplies no titles. Coverage shows **Display** freshness and **Auto generation** verification per calendar, and reports global completeness separately for deletion. **Eligible** means a normal automatic scan could queue the title; a Coverage refresh does not give pending jobs permission to dispatch.
+
+Verification lasts at most 16 minutes from the start of the read. A changed HA State or registry entry (including disable/re-enable), a new automatic grant, or a changed lookahead requires fresh proof. Reporting the same unchanged State does not invalidate it. Jobs need at least one currently verified source with the original registry ID and unignored raw summary for their normalized title, including after cache waits and at each permitted retry.
+
 A successful disable or Ignore acknowledgement prevents subsequent *new* unauthorized calendar attempts. It cannot cancel an already dispatched provider request, reverse billing, or guarantee that a provider stops internal retries. Results already returned remain subject to the existing persistence/review workflow.
 
 Activity Images retries only an explicit HTTP 429 rejection, at most three service attempts total. Timeout, connection failure and 5xx outcomes may already have billed work and are not automatically retried. Provider-internal retries and charges are not bounded by this count.
@@ -70,7 +74,9 @@ A corrupt/unreadable ignore list blocks calendar automatic generation and ignore
 
 The existing calendar snapshot keeps its original per-calendar title map and adds bounded raw occurrences and identity metadata for display. Restored data is stale and never authorizes paid work. Legacy trimmed snapshots do not invent original whitespace. Paid identity bindings come from ConfigEntry options, never from a missing/corrupt display snapshot.
 
-The queue persists origin/source records and a running-attempt boundary before dispatch. Legacy unclassified pending jobs require explicit review/retry. Interrupted provider attempts never replay automatically. Untouched explicit pending jobs remain resumable. Provenance-aware calendar jobs restored before the first fresh scan may record a harmless suppression; a later complete normal scan can enqueue eligible demand again. This is conservative restart churn, not an additional AI request.
+The queue persists origin/source records and a running-attempt boundary before dispatch. Legacy unclassified pending jobs require explicit review/retry. Interrupted provider attempts never replay automatically. Untouched explicit pending jobs remain resumable.
+
+A normal scan can replace a still-pending calendar job when a newly verified source shares its normalized title. One Store write records the old job as cancelled and a new job in the same queue slot with current provenance. A running job cannot borrow a new source; if it loses its last authorized source, a later normal scan can admit the fresh demand. After restart an old calendar receipt without a registry binding, or one that no longer matches, cannot authorize a call. The queue's failure, manual and retry barriers still apply.
 
 ## Deletion and concurrency
 
@@ -82,18 +88,20 @@ Lock order remains **calendar → queue → generator → cache**:
 | --- | --- |
 | Settings and ignore writes | Calendar first; publish policy only at the validated acknowledgement boundary. |
 | Calendar scan | Calendar, then queue for enqueue; no generator lock is acquired by the scanner. |
-| Coverage | Calendar for coherent raw groups/ignore revision; briefly queue for a job snapshot, released before bounded local cache lookups. Inventory runs before the calendar lock. |
+| Coverage | Inventory first. Under the calendar lock, resolve local images, release the cache lock, then snapshot the queue. A concurrent cache write can require a refresh. Source health is read after these waits. |
 | Queue worker | Queue for durable state changes, released before entering the generator. |
-| Automatic provider guard | Reads current immutable/rebound calendar state without acquiring calendar after generator; rechecks after cache I/O and before each retry. |
-| Permanent deletion | Existing calendar → queue → generator → cache hierarchy and fresh, complete demand verification. |
+| Automatic provider guard | Wait for any cache write to commit or roll back, resolve the image, then recheck source authorization before each call. No calendar lock is acquired under the generator. |
+| Permanent deletion | Check every plan item against global demand. Re-read all selected calendars under the cache transaction immediately before changing mappings or committing cleanup. A failed read or changed demand retains the originals. |
 
-Coverage can briefly delay settings/scans while resolving at most 64 title groups. There is no duplicate event database, new queue, new frontend framework, or new theme dependency.
+Coverage can briefly delay settings/scans while resolving the bounded event groups and saved exact ignores.
 
 ## Bounds and honest limits
 
-Scans retain the existing 1–60 day lookahead, 15-minute polling plus state-change refreshes, 512 events per calendar, and 64 distinct raw/resolution title bounds. Cancelled records are omitted when reported; an absent UID/status is not treated as cancellation. Providers expand recurring events. Missing times remain unknown rather than invented.
+Scans use the existing 1–60 day lookahead, 15-minute polling plus state-change refreshes, and concurrent reads with a 10-second timeout per calendar. Cancelled records are omitted when reported; an absent UID/status is not treated as cancellation. Providers expand recurring events. Missing times remain unknown rather than invented.
 
-Malformed, failed, stale or truncated demand cannot authorize automatic work or unsafe permanent deletion. The last display snapshot can remain visible with its error/freshness state. Image inventory retains the existing short cache; mutations and authenticated preview reads revalidate assets. Pagination reflects changing data, not an immutable collection.
+- **512 events per source.** An oversized response can display its first 512 events but cannot authorize paid work. A failed read or malformed payload retains last-known display data and leaves the persisted snapshot untouched.
+- **64 distinct exact summaries across monitored calendars.** Valid live responses take the display slots first. Stale, malformed or oversized sources cannot crowd out a verified sibling. Their display rows use any remaining slots; omitted rows do not remove library links or files. If the valid responses alone exceed 64 (including monitored-only calendars and distinct whitespace variants), automatic work pauses for the entire scan rather than billing an arbitrary prefix.
+- **Deletion requires all sources.** A partial, stale or over-limit scan cannot prove the absence of a consumer. Bounded display snapshots can survive restart, but never count as live proof.
 
 ## Human upgrade and rollback preparation
 
@@ -114,5 +122,7 @@ Sources checked against installed HA Core 2026.11.0 and current official documen
 - [Config entries and migration](https://contributors.home-assistant.io/core/integrations/config-entries/), [Options Flow](https://contributors.home-assistant.io/core/integrations/options-flow/): supported options transactions and no-reload listeners.
 - [Entity registry](https://contributors.home-assistant.io/core/integrations/entity-registry/): stable registry entries versus mutable entity IDs.
 - [WebSocket commands](https://developers.home-assistant.io/docs/frontend/extending/websocket-api/): schema registration and `require_admin`.
+
+For per-source verification, see HA Core 2026.12.0's [StateMachine](https://github.com/home-assistant/core/blob/2026.12.0/homeassistant/core.py) and [entity registry updates](https://github.com/home-assistant/core/blob/2026.12.0/homeassistant/helpers/entity_registry.py).
 
 See [the validation record](CALENDAR_COVERAGE_VALIDATION.md) for exact executed checks, review findings, remaining limitations and release prerequisites. Passing isolated tests does not establish production readiness or real-provider billing behavior.

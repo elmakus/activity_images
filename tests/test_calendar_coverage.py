@@ -285,28 +285,35 @@ async def test_ignore_acknowledgement_during_cache_wait_prevents_new_attempt(ha,
 
 
 @pytest.mark.asyncio
-async def test_ignore_after_rate_limit_rejection_blocks_the_next_provider_retry(ha, configured, monkeypatch):
+@pytest.mark.parametrize("has_sibling", [False, True])
+async def test_rate_limit_retry_requires_a_still_authorized_raw_source(ha, configured, monkeypatch, has_sibling):
     from custom_components.activity_images import retry
 
-    adapter, queue, _ = calendar(ha, configured, monkeypatch, ["Rate limited"])
+    events = {"calendar.school": {"events": [{"summary": "Rate limited"}]},
+              "calendar.work": {"events": [{"summary": "Rate LIMITED!"}] if has_sibling else []}}
+    adapter, queue, _ = behavior._calendar_test_setup(
+        ha, configured, monkeypatch, events, enabled=True, calendars=tuple(events))
     await adapter.async_refresh()
     attempts = []
+    call = ha.services.async_call
 
     class Rejected(Exception):
         status = 429
 
-    async def rejected(*_args, **_kwargs):
+    async def rejected_once(*args, **kwargs):
         attempts.append(1)
+        if len(attempts) == 1:
+            raise Rejected("Explicit rejection")
+        return await call(*args, **kwargs)
+
+    async def backoff(_seconds):
         await adapter.async_ignore("Rate limited", True, adapter.ignore_revision)
-        raise Rejected("Explicit rejection")
 
-    async def no_delay(_seconds):
-        pass
-
-    monkeypatch.setattr(ha.services, "async_call", rejected)
-    monkeypatch.setattr(retry.asyncio, "sleep", no_delay)
+    monkeypatch.setattr(ha.services, "async_call", rejected_once)
+    monkeypatch.setattr(retry.asyncio, "sleep", backoff)
     await queue._run()
-    assert attempts == [1] and queue._jobs[-1]["state"] == "cancelled"
+    assert len(attempts) == (2 if has_sibling else 1)
+    assert queue._jobs[-1]["state"] == ("completed" if has_sibling else "cancelled")
     await adapter.async_shutdown()
 
 
@@ -479,20 +486,22 @@ async def test_legacy_trimmed_snapshot_never_invents_an_original_raw_summary(ha,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["expired", "unavailable", "identity", "truncated"])
-async def test_pending_calendar_job_needs_current_fresh_complete_demand(ha, configured, monkeypatch, change):
+async def test_pending_calendar_job_needs_current_verified_source(ha, configured, monkeypatch, change):
     from datetime import UTC, datetime, timedelta
 
-    adapter, queue, _ = calendar(ha, configured, monkeypatch, ["Verified demand"])
+    adapter, queue, events = calendar(ha, configured, monkeypatch, ["Verified demand"])
     await adapter.async_refresh()
     assert queue._pending == ["Verified demand"]
     if change == "expired":
-        adapter.last_scan = (datetime.now(UTC) - timedelta(minutes=17)).isoformat()
+        adapter._presentation["calendar.school"]["last_ok"] = (datetime.now(UTC) - timedelta(minutes=17)).isoformat()
     elif change == "unavailable":
         ha._states["calendar.school"].state = "unavailable"
     elif change == "identity":
         ha.registry["calendar.school"].id = "unrelated-replacement"
     else:
-        adapter._demand_truncated = True
+        events["calendar.school"]["events"] = [{"summary": "Verified demand"}] * 513
+        await adapter.async_refresh()
+        assert adapter._demand_truncated
     await queue._run()
     assert not ha.services.calls and queue._jobs[-1]["state"] == "cancelled"
     await adapter.async_shutdown()
@@ -515,7 +524,7 @@ async def test_raw_ignored_sibling_cannot_authorize_but_unignored_normalized_sib
 
 
 @pytest.mark.asyncio
-async def test_mixed_failure_keeps_healthy_display_and_blocks_all_authorization(ha, configured, monkeypatch):
+async def test_mixed_failure_keeps_display_and_only_healthy_authorization(ha, configured, monkeypatch):
     from test_library import picture
 
     from custom_components.activity_images.calendar_api import coverage
@@ -552,8 +561,8 @@ async def test_mixed_failure_keeps_healthy_display_and_blocks_all_authorization(
     assert "work provider down" in (result["error"] or "")
     assert adapter.calendar_titles == canonical_titles  # Authority unchanged.
     assert adapter.raw_occurrences == canonical_raw
-    assert adapter.automatic_sources() == []
-    assert queue._pending == pending_before and not ha.services.calls  # No partial paid work.
+    assert [(s["calendar_entity_id"], s["raw_summary"]) for s in adapter.automatic_sources()] == [("calendar.school", "Shared Title")]
+    assert queue._pending == pending_before and not ha.services.calls  # Cached healthy title needs no new job.
     display = adapter.display_titles_map()
     assert display["calendar.school"] == ["Shared Title"]  # Healthy removal disappears.
     assert display["calendar.work"] == canonical_titles["calendar.work"]  # Failed retains.
@@ -606,6 +615,8 @@ async def test_valid_empty_clears_healthy_while_malformed_retains_stale(ha, conf
     assert adapter.display_titles_map()["calendar.work"] == ["Old work"]
     assert adapter.display_stale("calendar.school") is False
     assert adapter.display_stale("calendar.work") is True
+    assert adapter.automatic_calendar_verified("calendar.school")
+    assert not adapter.automatic_calendar_verified("calendar.work")
     assert adapter.automatic_sources() == [] and queue._pending == pending_before
     assert not ha.services.calls
     await adapter.async_shutdown()
@@ -642,7 +653,8 @@ async def test_per_calendar_timeout_updates_healthy_and_drains_fetch_tasks(ha, c
     assert adapter.display_titles_map()["calendar.work"] == ["Old work"]
     assert adapter.display_stale("calendar.work") is True
     assert adapter._fetch_tasks == set()
-    assert adapter.automatic_sources() == [] and not ha.services.calls
+    assert [(s["calendar_entity_id"], s["raw_summary"]) for s in adapter.automatic_sources()] == [("calendar.school", "Fresh school")]
+    assert not ha.services.calls
     await adapter.async_shutdown()
     assert adapter._fetch_tasks == set()
 
@@ -665,7 +677,8 @@ async def test_unload_during_slow_fetch_commits_nothing_and_cancels_owned_tasks(
     await entered.wait()
     await adapter.async_shutdown()
     release.set()
-    await asyncio.gather(refreshing, return_exceptions=True)
+    with pytest.raises(asyncio.CancelledError):
+        await refreshing
     assert adapter.calendar_titles == {"calendar.school": ["Old"]}
     assert adapter.display_titles_map()["calendar.school"] == ["Old"]
     assert queue._pending == ["Old"] and not ha.services.calls
@@ -721,6 +734,8 @@ async def test_restored_snapshot_is_display_only_with_stale_live_state(ha, confi
 
 @pytest.mark.asyncio
 async def test_coverage_disconnect_suppresses_partial_automatic_scan(ha, configured, monkeypatch):
+    import custom_components.activity_images.calendar_adapter as adapter_module
+
     events = {
         "calendar.school": {"events": [{"summary": "Do not enqueue"}]},
         "calendar.work": {"events": [{"summary": "Other"}]},
@@ -730,6 +745,9 @@ async def test_coverage_disconnect_suppresses_partial_automatic_scan(ha, configu
         calendars=("calendar.school", "calendar.work"),
     )
     entered, release = asyncio.Event(), asyncio.Event()
+    retries = []
+    monkeypatch.setattr(adapter_module, "async_call_later",
+                        lambda _hass, _delay, action: retries.append(action) or (lambda: None))
 
     async def slow(call):
         entered.set()
@@ -737,6 +755,8 @@ async def test_coverage_disconnect_suppresses_partial_automatic_scan(ha, configu
         requested = call.data.get("entity_id", [])
         if isinstance(requested, str):
             requested = [requested]
+        if "calendar.work" in requested:
+            raise RuntimeError("Unavailable calendar")
         return {entity: events[entity] for entity in requested if entity in events}
 
     ha.services.async_register("calendar", "get_events", slow)
@@ -749,9 +769,13 @@ async def test_coverage_disconnect_suppresses_partial_automatic_scan(ha, configu
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await readonly
-    await automatic
+    assert not (await automatic)["complete"]
     assert queue._pending == [] and not ha.services.calls
     assert adapter._generation_suppressed == 0
+    retry_scan, = retries
+    retry_scan(None)
+    await adapter._scan_task
+    assert queue._pending == [] and not ha.services.calls
     await adapter.async_shutdown()
 
 
@@ -796,3 +820,456 @@ async def test_removed_background_endpoint_is_purged_without_rebinding_calendar(
     ha.config_entries.async_update_entry = lambda *args, **kwargs: pytest.fail("Unexpected settings write")
     settings_api.migrate_settings(ha, entry)
     assert not ha.services.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["unavailable", "timeout", "malformed", "child_cancelled"])
+async def test_issue_13_healthy_calendar_can_generate_despite_other_failure(
+    ha, configured, monkeypatch, failure,
+):
+    import custom_components.activity_images.calendar_adapter as adapter_module
+
+    events = {
+        "calendar.school": {"events": []},
+        "calendar.work": {"events": [{"summary": "Work only"}]},
+    }
+    adapter, queue, _ = behavior._calendar_test_setup(
+        ha, configured, monkeypatch, events, enabled=True,
+        calendars=("calendar.school", "calendar.work"),
+    )
+    monkeypatch.setattr(adapter_module, "_CALENDAR_FETCH_TIMEOUT", 0.02)
+    if failure == "unavailable":
+        ha._states["calendar.work"].state = "unavailable"
+    if failure == "child_cancelled":
+        assert (await adapter.async_refresh_coverage())["complete"]
+    events["calendar.school"]["events"].append({"summary": "Fresh school"})
+
+    async def mixed(call):
+        entity = call.data["entity_id"][0]
+        if entity == "calendar.work":
+            if failure == "timeout":
+                await asyncio.Event().wait()
+            elif failure == "malformed":
+                return {entity: {"events": "not a list"}}
+            elif failure == "child_cancelled":
+                dependency = asyncio.get_running_loop().create_future()
+                dependency.cancel()
+                await dependency
+        return {entity: events[entity]}
+
+    ha.services.async_register("calendar", "get_events", mixed)
+    try:
+        status = await adapter.async_refresh()
+        assert not status["complete"] and status["stale"]
+        assert adapter.display_titles_map()["calendar.school"] == ["Fresh school"]
+        assert adapter.display_titles_map()["calendar.work"] == (["Work only"] if failure == "child_cancelled" else [])
+        assert adapter.display_stale("calendar.work")
+        assert not adapter.automatic_calendar_verified("calendar.work")
+        assert {s["calendar_entity_id"] for s in adapter.automatic_sources()} == {"calendar.school"}
+        assert queue._pending == ["Fresh school"]
+        await queue._run()
+        assert len(ha.services.calls) == 1
+        assert queue._jobs[-1]["state"] == "completed"
+        assert configured[0].exact("Fresh school")
+        assert not configured[0].exact("Work only")
+        # Independent automatic permission must never imply deletion permission.
+        with pytest.raises(adapter_module.GenerationSuppressed):
+            await adapter.async_read_live_demand()
+    finally:
+        await adapter.async_shutdown()
+        await queue.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["unavailable", "deselected"])
+async def test_issue_13_shared_title_one_healthy_source_one_generation(ha, configured, monkeypatch, change):
+    events = {
+        "calendar.school": {"events": [{"summary": "Shared title"}]},
+        "calendar.work": {"events": [{"summary": "Shared title "}]},
+    }
+    adapter, queue, _ = behavior._calendar_test_setup(
+        ha, configured, monkeypatch, events, enabled=True,
+        calendars=("calendar.school", "calendar.work"),
+    )
+    try:
+        await adapter.async_refresh()
+        assert len(queue._pending) == 1
+        if change == "unavailable":
+            ha._states["calendar.work"].state = "unavailable"
+        else:
+            # As published by HA before the options listener takes its lock.
+            adapter.settings[const.CONF_CALENDARS] = ["calendar.school"]
+            adapter.settings[const.CONF_AUTO_CALENDARS] = ["calendar.school"]
+        assert {source["calendar_entity_id"] for source in adapter.automatic_sources()} == {"calendar.school"}
+        await queue._run()
+        assert len(ha.services.calls) == 1
+        assert queue._jobs[-1]["state"] == "completed"
+    finally:
+        await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_issue_13_recovered_calendar_requires_new_scan(ha, configured, monkeypatch):
+    adapter, queue, _ = calendar(ha, configured, monkeypatch, ["Fresh proof"])
+    try:
+        await adapter.async_refresh()
+        old_state = ha._states["calendar.school"]
+        ha._states["calendar.school"] = SimpleNamespace(state="unavailable", attributes=old_state.attributes)
+        assert not adapter.automatic_sources()
+        ha._states["calendar.school"] = SimpleNamespace(state="on", attributes=old_state.attributes)
+        assert not adapter.automatic_sources()
+        await queue._run()
+        assert not ha.services.calls
+        await adapter.async_refresh()
+        assert adapter.automatic_calendar_verified("calendar.school")
+    finally:
+        await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_issue_13_partial_coverage_is_readonly_and_reports_independent_eligibility(ha, configured, monkeypatch):
+    from custom_components.activity_images.calendar_api import coverage
+    from custom_components.activity_images.library import ActivityImageLibrary
+
+    events = {
+        "calendar.school": {"events": [{"summary": "New school"}]},
+        "calendar.work": {"events": [{"summary": "Old work"}]},
+    }
+    adapter, queue, _ = behavior._calendar_test_setup(
+        ha, configured, monkeypatch, events, enabled=True,
+        calendars=("calendar.school", "calendar.work"),
+    )
+    try:
+        await adapter.async_refresh_coverage()
+        ha._states["calendar.work"].state = "unavailable"
+        await adapter.async_refresh_coverage()
+        cache = configured[0]
+        body = await coverage(SimpleNamespace(calendar=adapter, queue=queue, cache=cache,
+                                              library=ActivityImageLibrary(ha, cache)))
+        items = {item["raw_summary"]: item for item in body["items"]}
+        assert not body["scan"]["complete"]
+        assert items["New school"]["image_status"] == "missing"
+        assert items["New school"]["eligible_for_auto"]
+        assert items["Old work"]["image_status"] == "unknown"
+        assert not items["Old work"]["eligible_for_auto"]
+        assert not queue._pending and not ha.services.calls
+    finally:
+        await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_registry_disable_during_coverage_lookup_blocks_every_surface(ha, configured, monkeypatch):
+    from custom_components.activity_images.calendar_api import coverage
+    from custom_components.activity_images.engine import GenerationSuppressed
+    from custom_components.activity_images.library import ActivityImageLibrary
+
+    adapter, queue, _ = calendar(ha, configured, monkeypatch, ["Still in HA states"])
+    cache = configured[0]
+    await adapter.async_refresh_coverage()
+    find = cache.async_find
+
+    async def disable_during_lookup(*args, **kwargs):
+        result = await find(*args, **kwargs)
+        ha.registry["calendar.school"].disabled_by = "user"
+        return result
+
+    monkeypatch.setattr(cache, "async_find", disable_during_lookup)
+    body = await coverage(SimpleNamespace(calendar=adapter, queue=queue, cache=cache,
+                                          library=ActivityImageLibrary(ha, cache)))
+    entity = next(e for e in body["entities"] if e["monitor"])
+    row, = body["items"]
+    assert not entity["available"] and entity["display_stale"] and not entity["automatic_verified"]
+    assert row["calendars"][0]["stale"] and not row["calendars"][0]["automatic_verified"]
+    assert row["image_status"] == "unknown" and not row["eligible_for_auto"]
+    assert not body["scan"]["complete"]
+    with pytest.raises(GenerationSuppressed):
+        await adapter.async_read_live_demand()
+    await adapter.async_refresh()
+    assert not queue._pending and not ha.services.calls
+    await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_newly_verified_sibling_supersedes_pending_provenance_once(ha, configured, monkeypatch):
+    events = {"calendar.school": {"events": [{"summary": "Shared swim"}]}, "calendar.work": {"events": []}}
+    adapter, queue, _ = behavior._calendar_test_setup(
+        ha, configured, monkeypatch, events, enabled=True, calendars=tuple(events))
+    await adapter.async_refresh()
+    original, = queue._jobs
+    await adapter.async_ignore("Shared swim", True, 0)
+    events["calendar.work"]["events"].append({"summary": "Shared SWIM! "})
+    await adapter.async_refresh()
+    await adapter.async_refresh()
+    assert len(queue._pending) == 1
+    assert original["state"] == "cancelled"
+    pending = ha.saved[queue._store.key]["jobs"][-1]
+    assert pending["sources"] == [{"calendar_entity_id": "calendar.work",
+                                   "calendar_registry_id": ha.registry["calendar.work"].id,
+                                   "raw_summary": "Shared SWIM! "}]
+    await queue._run()
+    assert [job["state"] for job in queue._jobs] == ["cancelled", "completed"]
+    assert len(ha.services.calls) == 1
+    await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_coverage_cannot_revive_pending_payment_after_state_change(ha, configured, monkeypatch):
+    adapter, queue, _ = calendar(ha, configured, monkeypatch, ["Old job"])
+    await adapter.async_refresh()
+    ha._states["calendar.school"] = SimpleNamespace(entity_id="calendar.school", state="on", attributes={})
+    await adapter.async_refresh_coverage()
+    await queue._run()
+    assert not ha.services.calls and queue._jobs[-1]["state"] == "cancelled"
+    await adapter.async_refresh()
+    await queue._run()
+    assert len(ha.services.calls) == 1
+    await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_coverage_joins_automatic_scan_waiting_for_queue_admission(ha, configured, monkeypatch):
+    adapter, queue, _ = calendar(ha, configured, monkeypatch, ["Late join"])
+    entered = asyncio.Event()
+    enqueue = queue.async_enqueue
+
+    async def entering(*args, **kwargs):
+        entered.set()
+        return await enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(queue, "async_enqueue", entering)
+    async with queue._lock:
+        auto = asyncio.create_task(adapter.async_refresh())
+        await asyncio.wait_for(entered.wait(), 2)
+        readonly = asyncio.create_task(adapter.async_refresh_coverage())
+        await asyncio.sleep(0)
+        readonly.cancel()
+    await auto
+    with pytest.raises(asyncio.CancelledError):
+        await readonly
+    assert not queue._pending and not queue._jobs and not ha.services.calls
+    await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other", ["stale", "malformed", "too_many_events", "valid"])
+async def test_only_validated_live_titles_compete_for_global_authorization_cap(ha, configured, monkeypatch, other):
+    full = [{"summary": f"Work {i}"} for i in range(64)]
+    events = {"calendar.work": {"events": full.copy()}, "calendar.school": {"events": []}}
+    adapter, queue, _ = behavior._calendar_test_setup(
+        ha, configured, monkeypatch, events, enabled=True, calendars=tuple(events))
+    await adapter.async_refresh_coverage()
+    snapshot = deepcopy(ha.saved[adapter._store.key])
+    if other == "stale":
+        ha._states["calendar.work"].state = "unavailable"
+    elif other == "malformed":
+        events["calendar.work"]["events"].append({"summary": None})
+    elif other == "too_many_events":
+        events["calendar.work"]["events"].extend([full[0]] * 449)
+    events["calendar.school"]["events"] = [{"summary": "School activity"}]
+    assert not (await adapter.async_refresh())["complete"]
+    display = adapter.display_occurrences_map()
+    assert len({event["raw_summary"] for rows in display.values() for event in rows}) == 64
+    assert queue._pending == ([] if other == "valid" else ["School activity"])
+    if other in {"stale", "malformed"}:
+        assert ha.saved[adapter._store.key] == snapshot
+    await queue._run()
+    assert len(ha.services.calls) == (0 if other == "valid" else 1)
+    await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_registry_disable_enable_during_fetch_requires_fresh_source(ha, configured, monkeypatch):
+    adapter, queue, events = calendar(ha, configured, monkeypatch, ["Old receipt"])
+    entity = "calendar.school"
+    async def changed(_call):
+        # HA replaces the immutable registry entry on each update, even if
+        # the State was never removed and the stable registry ID is unchanged.
+        previous = ha.registry[entity]
+        ha.registry[entity] = SimpleNamespace(**{**vars(previous), "disabled_by": "user"})
+        ha.registry[entity] = SimpleNamespace(**vars(previous))
+        return events
+
+    ha.services.async_register("calendar", "get_events", changed)
+    status = await adapter.async_refresh()
+    assert not status["complete"] and not adapter.automatic_sources() and not queue._pending
+    from custom_components.activity_images.engine import GenerationSuppressed
+    with pytest.raises(GenerationSuppressed):
+        await adapter.async_read_live_demand()
+    assert not ha.services.calls
+    await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes", [{const.CONF_AUTO_CALENDARS: []},
+                                     {const.CONF_AUTO_CALENDARS: [], const.CONF_CALENDARS: []}])
+async def test_reselecting_before_options_listener_runs_needs_a_fresh_scan(ha, configured, monkeypatch, changes):
+    adapter, queue, _ = calendar(ha, configured, monkeypatch, ["Before reselection"])
+    engine = configured[1]
+    entry = SimpleNamespace(entry_id="entry", data=dict(engine.settings), options={},
+                            runtime_data=SimpleNamespace(calendar=adapter))
+    ha.config_entries.async_entries = lambda _domain: [entry]
+    adapter.settings = engine.settings = ConfigEntrySettings(entry)
+    await adapter.async_refresh()
+    await settings_api.save_settings(ha, changes, settings_api.revision(entry))
+    selected = {const.CONF_CALENDARS: ["calendar.school"], const.CONF_AUTO_CALENDARS: ["calendar.school"]}
+    await settings_api.save_settings(ha, selected, settings_api.revision(entry), confirm_auto=True)
+    await queue._run()
+    assert queue._jobs[-1]["state"] == "cancelled" and not ha.services.calls
+    await adapter.async_refresh()
+    await queue._run()
+    assert len(ha.services.calls) == 1
+    await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt", ["unchanged", "legacy", "rebound"])
+async def test_restored_calendar_attempt_cannot_borrow_a_new_identity(ha, configured, monkeypatch, receipt):
+    adapter, queue, _ = calendar(ha, configured, monkeypatch, ["Same event"])
+    await adapter.async_refresh()
+    await adapter.async_shutdown()
+    await queue.async_shutdown()
+    if receipt == "legacy":
+        del ha.saved[queue._store.key]["jobs"][0]["sources"][0]["calendar_registry_id"]
+    elif receipt == "rebound":
+        ha.registry["calendar.school"].id = "new-registry-entry"
+    restored, worker, _ = calendar(ha, configured, monkeypatch, ["Same event"])
+    await worker.async_setup(start_worker=False)
+    entered = asyncio.Event()
+    engine = configured[1]
+    generate = engine.async_generate
+
+    async def waiting(*args, **kwargs):
+        entered.set()
+        return await generate(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "async_generate", waiting)
+    async with engine._lock:
+        attempt = asyncio.create_task(worker._run())
+        await asyncio.wait_for(entered.wait(), 2)
+        await restored.async_refresh()  # A running job's stored receipt is immutable.
+        assert restored.automatic_calendar_verified("calendar.school")
+    await attempt
+    assert len(ha.services.calls) == (1 if receipt == "unchanged" else 0)
+    assert worker._jobs[0]["state"] == ("completed" if receipt == "unchanged" else "cancelled")
+    await restored.async_refresh()
+    await worker._run()
+    assert len(ha.services.calls) == 1
+    assert worker._jobs[-1]["sources"][0]["calendar_registry_id"] == ha.registry["calendar.school"].id
+    await restored.async_shutdown()
+    await worker.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_failed_store_write_does_not_publish_new_paid_provenance(ha, configured, monkeypatch):
+    events = {"calendar.school": {"events": [{"summary": "Same swim"}]}, "calendar.work": {"events": []}}
+    adapter, queue, _ = behavior._calendar_test_setup(ha, configured, monkeypatch, events, enabled=True,
+                                                     calendars=tuple(events))
+    await adapter.async_refresh()
+    saved = deepcopy(ha.saved[queue._store.key])
+    ha._states["calendar.school"].state = "unavailable"
+    events["calendar.work"]["events"] = [{"summary": "Same SWIM!"}]
+
+    async def fail(_data):
+        raise OSError("Synthetic receipt write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue._store, "async_save", fail)
+        assert "receipt write failure" in (await adapter.async_refresh())["error"]
+    assert queue._jobs == saved["jobs"] and queue._pending == saved["pending"]
+    assert ha.saved[queue._store.key] == saved
+    await queue._run()
+    assert queue._jobs[-1]["state"] == "cancelled" and not ha.services.calls
+    await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_does_not_bill_for_an_uncommitted_unlink(ha, configured, monkeypatch):
+    from test_library import picture
+
+    title, url = "Already linked", "/local/activity_images/kept.png"
+    adapter, queue, _ = calendar(ha, configured, monkeypatch, [title])
+    await adapter.async_refresh()
+    cache = configured[0]
+    original = picture(ha, "kept.png")
+    before = original.read_bytes()
+    await cache.async_link(title, url)
+    writing, checking, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    save = cache._store.async_save
+
+    async def fail_unlink(data):
+        if not writing.is_set():
+            writing.set()
+            await release.wait()
+            raise OSError("Could not persist unlink")
+        await save(data)
+
+    async def authorize(*args):
+        checking.set()
+        await adapter.async_authorize_generation(*args)
+
+    monkeypatch.setattr(cache._store, "async_save", fail_unlink)
+    monkeypatch.setattr(queue, "calendar_authorizer", authorize)
+    unlink = asyncio.create_task(cache.async_unlink(title, url))
+    await asyncio.wait_for(writing.wait(), 2)
+    worker = asyncio.create_task(queue._run())
+    await asyncio.wait_for(checking.wait(), 2)
+    release.set()
+    with pytest.raises(OSError, match="persist unlink"):
+        await unlink
+    await worker
+    assert not ha.services.calls and queue._jobs[-1]["state"] == "cancelled"
+    assert cache.exact(title) == url and original.read_bytes() == before
+    await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_coverage_does_not_offer_a_title_linked_during_queue_wait(ha, configured, monkeypatch):
+    from test_library import picture
+
+    from custom_components.activity_images.calendar_api import coverage
+    from custom_components.activity_images.image_cache import MappingConflict
+    from custom_components.activity_images.library import ActivityImageLibrary
+
+    adapter, queue, _ = calendar(ha, configured, monkeypatch, ["New link"])
+    await adapter.async_refresh_coverage()
+    cache = configured[0]
+    picture(ha, "link.png")
+    runtime = SimpleNamespace(calendar=adapter, queue=queue, cache=cache, library=ActivityImageLibrary(ha, cache))
+    snapshot = queue.async_coverage_snapshot
+
+    async def linked():
+        await cache.async_link("New link", "/local/activity_images/link.png")
+        return await snapshot()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "async_coverage_snapshot", linked)
+        with pytest.raises(MappingConflict):
+            await coverage(runtime)
+    item, = (await coverage(runtime))["items"]
+    assert item["image_status"] == "available" and not item["eligible_for_auto"]
+    assert not queue._pending and not ha.services.calls
+    await adapter.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes", [1, 2])
+async def test_state_change_during_fetch_uses_one_coalesced_followup(ha, configured, monkeypatch, changes):
+    adapter, queue, _ = calendar(ha, configured, monkeypatch, [])
+    calls = 0
+
+    async def changing(_call):
+        nonlocal calls
+        calls += 1
+        if calls <= changes:
+            ha._states["calendar.school"] = SimpleNamespace(entity_id="calendar.school", state="on", attributes={})
+            adapter._schedule_scan()  # Native state-change listener.
+            return {"calendar.school": {"events": [{"summary": "Obsolete event"}]}}
+        return {"calendar.school": {"events": [{"summary": "Current event"}]}}
+
+    ha.services.async_register("calendar", "get_events", changing)
+    result = await adapter.async_refresh()
+    assert calls == 2 and result["complete"] == (changes == 1)
+    assert queue._pending == (["Current event"] if changes == 1 else [])
+    assert (adapter._retry_cancel is None) == (changes == 1)
+    assert not ha.services.calls
+    await adapter.async_shutdown()

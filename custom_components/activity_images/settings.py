@@ -155,6 +155,10 @@ def options_for_update(hass: HomeAssistant, entry: ActivityImagesConfigEntry, ch
         runtime.deletions.validate_reference(after[CONF_REFERENCE_MEDIA_ID])
     if before == after:
         return dict(entry.options)
+    if runtime is not None and (added := set(after[CONF_AUTO_CALENDARS]) - set(before[CONF_AUTO_CALENDARS])):
+        # These sources are currently disarmed. Two saves can precede HA's
+        # options listener; an old job must wait for a scan under the new grant.
+        runtime.calendar.invalidate_auto_sources(added)
     bindings = entry.options.get(CALENDAR_BINDINGS, entry.data.get(CALENDAR_BINDINGS, {}))
     bindings = bindings if isinstance(bindings, dict) else {}
     selected = {

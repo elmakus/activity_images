@@ -100,9 +100,11 @@ async def build(directory: str) -> dict:
     art.save(source)
 
     provider_calls = []
+    events = {"calendar.school": {"events": EVENTS["calendar.school"]["events"].copy()},
+              "calendar.work": {"events": [{"summary": "Work only"}]}}
 
     async def fake_events(call) -> dict[str, Any]:
-        return EVENTS
+        return {entity: events[entity] for entity in call.data["entity_id"] if entity in events}
 
     hass.services.async_register("calendar", "get_events", fake_events,
                                  supports_response=SupportsResponse.ONLY)
@@ -138,7 +140,7 @@ async def build(directory: str) -> dict:
         return hass.auth.async_create_access_token(refresh)
 
     return {"hass": hass, "manager": manager, "entry": entry, "runtime": runtime,
-            "provider_calls": provider_calls, "resolve": fake_resolve,
+            "provider_calls": provider_calls, "events": events, "resolve": fake_resolve,
             "admin_token": await token(admin), "user_token": await token(regular)}
 
 
@@ -326,11 +328,29 @@ async def run_assertions(ctx: dict) -> None:
         assert not auto_bare["success"] and auto_bare["error"]["code"] == "settings_error", auto_bare
         assert "explicit paid confirmation" in auto_bare["error"]["message"], auto_bare
         assert len(provider_calls) == 1
-        auto_confirmed = await command(
-            admin_ws, "activity_images/settings/save", revision=revision, confirm_auto=True,
-            values={CONF_AUTO_CALENDARS: ["calendar.school"]})
-        assert auto_confirmed["success"] and auto_confirmed["result"]["changed"], auto_confirmed
-        assert entry.options[CONF_AUTO_CALENDARS] == ["calendar.school"]
+        await hass.async_block_till_done()
+        hass.states.async_set("calendar.work", "unavailable")
+        with patch("custom_components.activity_images.generated_image.async_resolve_media", side_effect=ctx["resolve"]):
+            auto_confirmed = await command(
+                admin_ws, "activity_images/settings/save", revision=revision, confirm_auto=True,
+                values={CONF_AUTO_CALENDARS: ["calendar.school", "calendar.work"]})
+            assert auto_confirmed["success"] and auto_confirmed["result"]["changed"], auto_confirmed
+            await hass.async_block_till_done()
+        assert entry.options[CONF_AUTO_CALENDARS] == ["calendar.school", "calendar.work"]
+        # The three raw Basen variants share one missing image. Swim is linked,
+        # Café is ignored, and enabled-but-unavailable work has no authority.
+        assert len(provider_calls) == 2 and runtime.cache.exact(RAW_PLAIN)
+        assert not runtime.cache.exact("Work only")
+        stored_jobs = await Store(hass, 1, "activity_images_jobs").async_load()
+        auto_job, = [job for job in stored_jobs["jobs"] if job.get("origin") == "calendar"]
+        school = er.async_get(hass).async_get("calendar.school")
+        assert auto_job["state"] == "completed"
+        assert {(s["calendar_registry_id"], s["raw_summary"]) for s in auto_job["sources"]} == {
+            (school.id, raw) for raw in (RAW_SPACE, RAW_PLAIN, RAW_CASE)}
+        partial = (await calendar_ws(admin_ws, "coverage"))["result"]
+        sources = {row["entity_id"]: row for row in partial["entities"]}
+        assert not partial["scan"]["complete"] and sources["calendar.school"]["automatic_verified"]
+        assert not sources["calendar.work"]["available"] and not sources["calendar.work"]["automatic_verified"]
         stale_save = await command(
             admin_ws, "activity_images/settings/save", revision=revision,
             values={CONF_LOOKAHEAD_DAYS: 21})
@@ -340,7 +360,9 @@ async def run_assertions(ctx: dict) -> None:
             values={CONF_AUTO_CALENDARS: []})
         assert auto_off["success"], auto_off
         assert entry.options[CONF_AUTO_CALENDARS] == []
-        assert len(provider_calls) == 1
+        assert len(provider_calls) == 2
+        hass.states.async_set("calendar.work", "off")
+        await hass.async_block_till_done()
 
         with patch("homeassistant.config_entries._async_get_flow_handler",
                    AsyncMock(return_value=ActivityImagesConfigFlow)):
@@ -348,17 +370,35 @@ async def run_assertions(ctx: dict) -> None:
             assert form["type"] == "form", form
             current = read_settings(hass)["values"]
             confirm = await manager.options.async_configure(
-                form["flow_id"], form_input({**current, CONF_AUTO_CALENDARS: ["calendar.school"]}))
+                form["flow_id"], form_input({**current, CONF_CALENDARS: ["calendar.school", "calendar.work"],
+                                             CONF_AUTO_CALENDARS: ["calendar.school"]}))
             assert confirm["type"] == "form" and confirm["step_id"] == "confirm_auto", confirm
             finished = await manager.options.async_configure(form["flow_id"], {"confirm_paid": True})
             assert finished["type"] == "create_entry", finished
             assert entry.options[CONF_AUTO_CALENDARS] == ["calendar.school"]
         await hass.async_block_till_done()
-        assert len(provider_calls) == 1, provider_calls
+        assert calendar.status()["complete"] and len(provider_calls) == 2, provider_calls
+        ctx["events"]["calendar.school"]["events"].append({"summary": "New school event"})
+        ctx["events"]["calendar.work"] = {"events": "invalid"}
+        partial = (await calendar_ws(admin_ws, "refresh"))["result"]
+        fresh = next(item for item in partial["items"] if item["raw_summary"] == "New school event")
+        assert not partial["scan"]["complete"] and fresh["eligible_for_auto"]
+        assert not runtime.queue.status()["pending"] and len(provider_calls) == 2
+
+        # Native HA keeps identical reports in the same State but replaces
+        # registry entries on disable/enable, even with the same registry id.
+        state = hass.states.get(school.entity_id)
+        hass.states.async_set(school.entity_id, state.state, state.attributes)
+        assert calendar.automatic_calendar_verified(school.entity_id)
+        registry = er.async_get(hass)
+        registry.async_update_entity(school.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+        assert not calendar.automatic_calendar_verified(school.entity_id)
+        registry.async_update_entity(school.entity_id, disabled_by=None)
+        assert not calendar.automatic_calendar_verified(school.entity_id)
         await admin_ws.close()
         await user_ws.close()
 
-    print(f"SMOKE-OK tracked=5 ignored_exact=2 linked=1 manual_paid=1 "
+    print(f"SMOKE-OK tracked=5 ignored_exact=2 linked=1 manual_fake=1 automatic_fake=1 "
           f"provider_calls={len(provider_calls)} ha={__version__} python={sys.version.split()[0]}")
 
 
