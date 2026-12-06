@@ -65,17 +65,23 @@ def test_diagnostics_are_read_only_and_service_safe():
     assert service_calls == [("ai_task", "generate_image"), ("calendar", "get_events")]
 
 
-@pytest.mark.parametrize("capabilities,reference,expected", [
-    (1,"","image_generation_unsupported"),
-    (4,"","available"),
-    (4,"media-source://media_source/local/ref.png","attachments_unsupported"),
-    (6,"media-source://media_source/local/ref.jpg","available"),
-    ("bad","","image_generation_unsupported"),
+@pytest.mark.parametrize("activity,registered,capabilities,reference,expected", [
+    (None, True, 4, "", "unavailable"),
+    ("unavailable", True, 4, "", "unavailable"),
+    ("unknown", False, 4, "", "unavailable"),
+    ("unknown", True, 1, "", "image_generation_unsupported"),
+    ("unknown", True, 4, "", "available"),
+    ("2026-12-01T12:00:00+00:00", True, 4, "", "available"),
+    ("unknown", True, 4, "media-source://media_source/local/ref.png", "attachments_unsupported"),
+    ("unknown", True, 6, "media-source://media_source/local/ref.jpg", "available"),
+    ("unknown", True, "bad", "", "image_generation_unsupported"),
 ])
-def test_diagnostics_check_selected_provider_capabilities(capabilities, reference, expected):
-    state = SimpleNamespace(state="idle", attributes={"supported_features":capabilities})
-    hass = SimpleNamespace(states=SimpleNamespace(get=lambda _:state),
-                           services=SimpleNamespace(has_service=lambda *_:True),
+def test_diagnostics_check_selected_provider_capabilities(activity, registered, capabilities, reference, expected):
+    state = None
+    if activity is not None:
+        state = SimpleNamespace(state=activity, attributes={"supported_features": capabilities})
+    hass = SimpleNamespace(states=SimpleNamespace(get=lambda _: state),
+                           services=SimpleNamespace(has_service=lambda *_: registered),
                            registry={})
     entry = SimpleNamespace(data={}, options={const.CONF_AI_ENTITY:"ai_task.test",
                                               const.CONF_REFERENCE_MEDIA_ID:reference})

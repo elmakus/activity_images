@@ -1,4 +1,4 @@
-"""Native HA 2026.11 options, persistence and live-work regressions, fully isolated.
+"""HA Core 2026.12.0 / Python 3.14.10 options, persistence and live-work regressions, fully isolated.
 
 Only platform discovery/loading is bypassed. ConfigEntry, ConfigEntries, options
 flow completion, update listeners, storage, services and image processing are real.
@@ -68,7 +68,8 @@ def form_input(values):
 
 
 async def run():
-    assert __version__ in {"2026.11.0", "2026.11.3"}
+    assert __version__ == "2026.12.0", __version__
+    assert sys.version_info == (3, 14, 10, "final", 0), sys.version
     with tempfile.TemporaryDirectory(prefix="activity-settings-native-") as directory:
         hass = HomeAssistant(directory)
         loader.async_setup(hass)
@@ -155,7 +156,7 @@ async def run():
                 return {"media_source_id":"media-source://test/generated.png"}
             async def local_result(*_args):
                 return SimpleNamespace(path=source, url="")
-            # Exercise the actual HA 2026.11 media-selector validation rather than
+            # Exercise the native HA media-selector validation rather than
             # letting a schema-free mock accept a missing media_content_type.
             import probatio as vol
             hass.services.async_register("ai_task", "generate_image", fake_provider,

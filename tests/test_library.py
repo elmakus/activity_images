@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import os
 from io import BytesIO
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -630,6 +632,31 @@ async def test_missing_file_cleanup_does_not_remove_replaced_mapping(ha, configu
     with pytest.raises(ValueError, match="mapping changed"):
         await lookup
     assert cache.exact("Walking Outside") == new
+
+
+@pytest.mark.asyncio
+async def test_overlong_basename_is_a_miss_but_directory_failure_is_fatal(ha, configured, monkeypatch):
+    cache, _ = configured
+    root = picture(ha, "valid.png").parent
+    name_max = os.pathconf(root, "PC_NAME_MAX")
+    assert name_max > 0
+    invalid = "/local/activity_images/" + "é" * (name_max // 2) + ".png"
+    live = "/local/activity_images/valid.png"
+    await cache.async_remember("Walking Outside", invalid)
+    await cache.async_remember("Walking Outsides", live)
+    assert await cache.async_find("Walking Outside", touch=False, prune=False) == live
+    assert cache.exact("Walking Outside") == invalid
+    assert await cache.async_find("Walking Outside") == live
+    assert cache.exact("Walking Outside") is None
+
+    def unavailable(_root):
+        raise OSError(errno.ENAMETOOLONG, "Owned directory unavailable")
+
+    monkeypatch.setattr(cache_module, "open_root", unavailable)
+    with pytest.raises(OSError) as failure:
+        await cache.async_find("Walking Outsides")
+    assert failure.value.errno == errno.ENAMETOOLONG
+    assert cache.exact("Walking Outsides") == live
 
 
 @pytest.mark.asyncio

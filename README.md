@@ -4,7 +4,7 @@
 
 Standalone activity-icon generator for [Home Assistant](https://www.home-assistant.io/), developed from the image-generation approach used by the MIT-licensed [Home Tasks](https://github.com/L3t4l3s/home-tasks).
 
-**Version 0.7.0.** Use published stable tags for installation. See [release notes](docs/RELEASE_NOTES_v0.7.0.md) and [Platinum verification](docs/PLATINUM_VALIDATION.md).
+**Version 0.7.1.** Use published stable tags for installation. See [release notes](docs/RELEASE_NOTES_v0.7.1.md) and [historical Platinum verification](docs/PLATINUM_VALIDATION.md).
 
 The 0.6.1 maintenance release improves paid-request safety, image validation, library persistence, calendar authorization, native diagnostics and measured cache performance. See [release notes](docs/RELEASE_NOTES_v0.6.1.md), [audit validation](docs/AUDIT_HARDENING_VALIDATION.md) and [optimization validation](docs/OPTIMIZATION_VALIDATION.md). Previous [0.6.0 review hardening](docs/RELEASE_NOTES_v0.6.0.md), [Calendar Coverage](docs/RELEASE_NOTES_v0.5.0.md), [Settings](docs/RELEASE_NOTES_v0.4.0.md) and [library recovery](docs/RELEASE_NOTES_v0.3.0.md) remain applicable.
 
@@ -33,6 +33,8 @@ Existing entity IDs, public URLs, reference-image behavior, fuzzy title matching
 ## Installation
 
 On Home Assistant **2026.11.0 or later**, add `elmakus/activity_images` as a custom **Integration** in **Settings → Marketplace** and install the stable release. Restart Home Assistant when prompted, then add **Activity Images** in **Settings → Devices & services**. See [installation, updates and recovery](docs/INSTALLATION_AND_RELEASE.md) for manual installation and existing development builds.
+
+Native CI targets **Home Assistant Core 2026.12.0 on Python 3.14.10**. The [Python workflow](.github/workflows/ci.yml) pins Core's conversation dependencies for the AI Task fixtures. The HA-free engine tests also run on Python 3.13.
 
 An `ai_task.*` provider is **optional in library-only mode**; configure it later to enable generation. Optionally supply a reference-image `media-source://` ID and selected calendars. The original tactile 3D style remains the default, now requesting genuine alpha-channel transparency without fallback. Only the exact previous built-in defaults are upgraded automatically; custom prompt overrides remain unchanged. Calendar scanning is opt-in. Each monitored calendar has its own automatic-generation opt-in, off for newly selected calendars.
 
@@ -77,6 +79,9 @@ Open **Activity Images** in the Home Assistant sidebar as an administrator, or n
 - **Queue & history:** inspect running/pending jobs, failures, candidates, deletion operations, and the last 100 terminal generation records. The last 100 completed/abandoned deletion operations retain detailed recovery evidence; older terminal operations retain compact idempotency receipts, not visible in the active history. Tombstones and retry/manual protections are never automatically removed. Small authenticated previews show real available results without cropping; missing/deleted results have clear placeholders. Cancel only waiting work. Retry is an explicit potentially paid action. Closing the panel does not cancel a job. Interrupted requests are not replayed after restart. Legacy unclassified background work remains visible for explicit review/retry; provenance-aware calendar work requires fresh verification.
 
 Both the manager's **Clear recorded errors** and public `activity_images.clear_errors` retain persisted retry barriers. Clearing an error no longer authorizes a new paid attempt. Use the separately confirmed **Retry** or a deliberately requested candidate. Library and Queue controls do not change automatic generation; the Settings tab can update that option explicitly.
+
+An earlier 429 does not authorize another request after a timeout, disconnect, server error or interruption.
+Cancelling ordinary waiting background work allows the title to be queued again. Cancelling a waiting **Retry** keeps automatic generation blocked for that title, even after restart. You can still confirm **Retry** again.
 
 The library supports at least **4,000 unique images**, not a deletion threshold. There is no LRU eviction of associations or automatic garbage collection. Physical deletion requires its own explicit confirmation. Gallery pages contain at most 96 records (the panel uses 48), with lazy authenticated previews. The inventory checks image headers/structure without decoding the entire collection; previews and linking perform full decoding. Files over **20 MiB** or **25 million pixels**, unsupported formats, corrupt files, and symlinks are excluded or rejected. Supported standalone formats are PNG, WebP, JPEG, and GIF. Inventory refreshes on demand, after generated assets, or after its short cache expires. Offset pagination reflects the current collection, not an immutable snapshot.
 

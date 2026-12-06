@@ -1,4 +1,4 @@
-"""Native HA 2026.11 calendar Coverage smoke: real ConfigEntries, registry,
+"""HA Core 2026.12.0 / Python 3.14.10 calendar Coverage smoke: real ConfigEntries, registry,
 options flow, authenticated WS admin/schema checks and local fakes only.
 
 Run from the repo root: python tests/smoke_calendar_coverage_ha.py
@@ -171,7 +171,6 @@ async def run_assertions(ctx: dict) -> None:
     runtime = ctx["runtime"]
     provider_calls = ctx["provider_calls"]
     calendar = runtime.calendar
-    assert __version__ in {"2026.11.0", "2026.11.3"}, __version__
 
     status = await calendar.async_refresh()
     # Five exact raw occurrences collapse to four trimmed titles; the
@@ -360,7 +359,7 @@ async def run_assertions(ctx: dict) -> None:
         await user_ws.close()
 
     print(f"SMOKE-OK tracked=5 ignored_exact=2 linked=1 manual_paid=1 "
-          f"provider_calls={len(provider_calls)} ha={__version__}")
+          f"provider_calls={len(provider_calls)} ha={__version__} python={sys.version.split()[0]}")
 
 
 HARNESS_HTML = """<!doctype html>
@@ -483,6 +482,8 @@ async def main() -> None:
     parser.add_argument("--ready-file", default=None,
                         help="write harness metadata JSON (URL + PID, no token) here")
     args = parser.parse_args()
+    assert __version__ == "2026.12.0", __version__
+    assert sys.version_info == (3, 14, 10, "final", 0), sys.version
     with tempfile.TemporaryDirectory(prefix="activity-coverage-smoke-") as directory:
         ctx = await build(directory)
         status = await ctx["runtime"].calendar.async_refresh()

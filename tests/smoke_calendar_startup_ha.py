@@ -1,6 +1,6 @@
 """Isolated real-HA lifecycle regression checks; no live calendar or AI provider.
 
-Run with HA Core 2026.11.0 installed: python tests/smoke_calendar_startup_ha.py
+Run with HA Core 2026.12.0 on Python 3.14.10: python tests/smoke_calendar_startup_ha.py
 Kept in a subprocess because test_behavior replaces HA modules globally.
 """
 from __future__ import annotations
@@ -513,7 +513,8 @@ async def swallowed_snapshot_write_failure_preserves_last_good(hass):
 
 
 async def run():
-    assert __version__ in {"2026.11.0", "2026.11.3"}, __version__
+    assert __version__ == "2026.12.0", __version__
+    assert sys.version_info == (3, 14, 10, "final", 0), sys.version
     with tempfile.TemporaryDirectory(prefix="ha-calendar-smoke-") as directory:
         hass = HomeAssistant(directory)
         dr.async_setup(hass)
@@ -541,7 +542,8 @@ async def run():
             for task in asyncio.all_tasks()
         )
         await hass.async_stop()
-    print("Calendar startup/lifecycle smoke passed (real HA 2026.11.0; no provider calls)")
+    print(f"Calendar startup/lifecycle smoke passed (HA Core {__version__} / "
+          f"Python {sys.version.split()[0]}; no provider calls)")
 
 
 if __name__ == "__main__":

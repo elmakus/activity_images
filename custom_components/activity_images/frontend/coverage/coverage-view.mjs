@@ -2,9 +2,8 @@
  * assign/ignore actions and a separately confirmed manual generation.
  * Opening, filtering, searching, refreshing or editing ignores never
  * sends AI requests. All user-originated strings are assigned as text. */
-const COVERAGE = "activity_images/calendar/coverage";
-const REFRESH = "activity_images/calendar/refresh";
-const IGNORE = "activity_images/calendar/ignore";
+import {action, element, statusMessage} from "../settings/controls.mjs";
+
 const FILTERS = [["all", "All"], ["missing", "Missing"], ["available", "Available"],
   ["ignored", "Ignored"], ["queued", "Queued"], ["failed", "Failed"]];
 const SORTS = [["title", "Title"], ["occurrences", "Occurrences"]];
@@ -41,22 +40,6 @@ const STYLE = [
   "dialog h2 { margin-top:0; } .actions { display:flex; gap:12px; justify-content:flex-end; margin-top:20px; flex-wrap:wrap; }",
   "@media(max-width:600px) { .toolbar > * { flex:1 1 100%; } dialog { padding:16px; } }",
 ].join("\n");
-
-function element(tag, text, className) {
-  const node = document.createElement(tag);
-  if (text !== undefined) node.textContent = text;
-  if (className) node.className = className;
-  return node;
-}
-function action(text, onClick) {
-  const node = element("button", text);
-  node.type = "button";
-  node.addEventListener("click", onClick);
-  return node;
-}
-function statusMessage(error) {
-  return error?.message || String(error);
-}
 
 export class ActivityImagesCoverage extends HTMLElement {
   constructor() {

@@ -79,7 +79,8 @@ async def run():
 
         async def fake_ai_provider(call) -> ServiceResponse:
             seen.append(call.data)
-            return {"media_source_id": "media-source://ai_task/image/smoke.png"}
+            return {"media_source_id": "media-source://ai_task/image/smoke.png",
+                    "revised_prompt": f"Provider revision: {call.data['instructions']}"}
 
         hass.services.async_register(
             "ai_task", "generate_image",
@@ -91,7 +92,7 @@ async def run():
             assert media == "media-source://ai_task/image/smoke.png"
             return SimpleNamespace(path=raw_source, url="/api/ai_task/image/smoke.png")
 
-        hass.states.async_set("ai_task.fake_real_provider", "idle", {"supported_features": 4})
+        hass.states.async_set("ai_task.fake_real_provider", "unknown", {"supported_features": 4})
         entry: Any = TestEntry()
         hass.config_entries.async_entries = lambda *_: [entry]
         with patch(
@@ -103,6 +104,7 @@ async def run():
             wrapper.hass = hass
             wrapper.entity_id = "ai_task.activity_images"
             assert wrapper.available
+            assert not seen
             assert AITaskEntityFeature.GENERATE_IMAGE in wrapper.supported_features
             task = GenImageTask(
                 name="home_tasks_f1e2d3",
@@ -124,9 +126,12 @@ async def run():
             assert isinstance(first.revised_prompt, str)
             assert "Green Waste Collection" in first.revised_prompt
             assert "square 1:1 aspect ratio" not in first.revised_prompt
+            assert first.revised_prompt == f"Provider revision: {seen[0]['instructions']}"
 
             # Second invocation must reuse the independent cache, not call AI.
+            entry.options = {**entry.options, "prompt_template": "Current request: {title}"}
             second = await wrapper._async_generate_image(task, session)
+            assert second.revised_prompt == "Current request: Green Waste Collection"
             assert second.image_data == first.image_data
             assert len(seen) == 1
             # A native AI Task call can still reuse a local image when the
@@ -146,10 +151,10 @@ async def run():
                 hass.states.async_set("ai_task.fake_real_provider", "unavailable", {"supported_features": 4})
                 await hass.async_block_till_done()
                 assert not wrapper.available and warning.call_count == 1
-                hass.states.async_set("ai_task.fake_real_provider", "unknown", {"supported_features": 4})
+                hass.states.async_remove("ai_task.fake_real_provider")
                 await hass.async_block_till_done()
-                assert warning.call_count == 1
-                hass.states.async_set("ai_task.fake_real_provider", "idle", {"supported_features": 4})
+                assert not wrapper.available and warning.call_count == 1
+                hass.states.async_set("ai_task.fake_real_provider", "unknown", {"supported_features": 4})
                 await hass.async_block_till_done()
                 assert wrapper.available and info.call_count == 1
                 hass.states.async_set("ai_task.replacement", "idle", {"supported_features": 4})

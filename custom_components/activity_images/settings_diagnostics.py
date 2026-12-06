@@ -28,7 +28,8 @@ def provider_diagnostics(hass: HomeAssistant, entry: ActivityImagesConfigEntry |
 
     provider = values[CONF_AI_ENTITY]
     state = hass.states.get(provider) if provider else None
-    provider_active = bool(state and state.state not in ("unknown", "unavailable"))
+    # AI Task state is the last activity; HA publishes "unknown" before the first task.
+    provider_active = state is not None and state.state != "unavailable"
     provider_service = hass.services.has_service("ai_task", "generate_image")
     features = state.attributes.get("supported_features", 0) if state else 0
     features = features if isinstance(features, int) else 0

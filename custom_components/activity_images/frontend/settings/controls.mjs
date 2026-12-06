@@ -27,9 +27,6 @@ export function field(label, value, onChange, options = {}) {
   wrapper.append(input);
   return {wrapper, input};
 }
-export function parseCalendars(text) {
-  return text.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
-}
 export function statusMessage(error) {
   return error?.message || String(error);
 }

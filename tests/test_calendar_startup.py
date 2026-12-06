@@ -10,9 +10,12 @@ def test_calendar_startup_real_ha_subprocess():
     try:
         installed = version("homeassistant")
     except PackageNotFoundError:
-        raise SkipTest("Run smoke_calendar_startup_ha.py with HA Core 2026.11.0 installed") from None
-    if installed not in {"2026.11.0", "2026.11.3"}:
-        raise SkipTest(f"Calendar lifecycle smoke targets HA Core 2026.11.0, not {installed}")
+        installed = "not installed"
+    if installed != "2026.12.0" or sys.version_info != (3, 14, 10, "final", 0):
+        raise SkipTest(
+            "Calendar lifecycle smoke requires HA Core 2026.12.0 / Python 3.14.10; "
+            f"found HA Core {installed} / Python {sys.version.split()[0]}"
+        )
     result = subprocess.run(
         [sys.executable, str(Path(__file__).with_name("smoke_calendar_startup_ha.py"))],
         capture_output=True, text=True, timeout=40, check=False,

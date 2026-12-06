@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
 import re
@@ -363,25 +364,17 @@ class ActivityImageCache:
             return exact["image_url"]
         if self._entries.get(key) is not exact:
             raise MappingConflict("Title mapping changed during lookup; retry lookup")
-        if exact and prune:
-            await self._async_forget_keys({key}, expected_url=exact["image_url"])
-
-        if not similar:
-            return None
-        tokens = _title_tokens(key)
-        if not tokens:
-            return None
+        missing = {key: exact} if exact else {}
+        tokens = _title_tokens(key) if similar else set()
         candidate_keys: set[str] = set()
         for token in tokens:
             candidate_keys.update(self._token_index.get(token, set()))
+        candidate_keys.discard(key)
 
-        best_key: str | None = None
-        best_score = DEFAULT_SIMILARITY_THRESHOLD
-        for candidate_key in sorted(candidate_keys):
-            candidate_tokens = set(
-                self._entries[candidate_key].get("tokens")
-                or _title_tokens(candidate_key)
-            )
+        ranked: list[tuple[float, str, MappingEntry]] = []
+        for candidate_key in candidate_keys:
+            entry = self._entries[candidate_key]
+            candidate_tokens = set(entry.get("tokens") or _title_tokens(candidate_key))
             smaller_token_count = min(len(tokens), len(candidate_tokens))
             if not smaller_token_count:
                 continue
@@ -389,27 +382,32 @@ class ActivityImageCache:
             if overlap < DEFAULT_TOKEN_OVERLAP:
                 continue
             score = SequenceMatcher(None, key, candidate_key).ratio()
-            if score >= best_score:
-                best_key = candidate_key
-                best_score = score
+            if score >= DEFAULT_SIMILARITY_THRESHOLD:
+                ranked.append((score, candidate_key, entry))
 
-        if best_key is None:
-            return None
-        image_url = self._entries[best_key]["image_url"]
-        if not await self._async_url_exists(image_url):
-            if self._mapped_url(best_key) != image_url:
-                raise MappingConflict("Image mapping changed during lookup; retry lookup")
-            if prune:
-                await self._async_forget_keys({best_key}, expected_url=image_url)
-            return None
+        ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        match: tuple[str, str] | None = None
+        for _, candidate_key, entry in ranked:
+            image_url = entry["image_url"]
+            if await self._async_url_exists(image_url):
+                if touch:
+                    await self._async_touch_url(image_url)
+                match = candidate_key, image_url
+                break
+            missing[candidate_key] = entry
 
-        # A fuzzy lookup updates the canonical image's recency without creating
-        # an unbounded title alias for every wording variation.
-        if touch:
-            await self._async_touch_url(image_url)
-        self._check_lookup(best_key, image_url)
-        if key != best_key and self._entries.get(key) is not exact and self._entries.get(key) is not None:
+        # Do not prune earlier misses if a later file cannot be inspected.
+        if missing and prune:
+            await self._async_forget_keys(missing)
+        else:
+            self._check_missing(missing)
+        current = self._entries.get(key)
+        if current is not None and current is not exact:
             raise MappingConflict("Exact title mapping changed during lookup; retry lookup")
+        if match is None:
+            return None
+        best_key, image_url = match
+        self._check_lookup(best_key, image_url)
         return image_url
 
     def _check_lookup(self, key: str, url: str) -> None:
@@ -445,11 +443,14 @@ class ActivityImageCache:
             for entry in self._entries.values()
         )
 
+    def _check_missing(self, missing: dict[str, MappingEntry]) -> None:
+        if any(self._entries.get(key) is not entry for key, entry in missing.items()):
+            raise MappingConflict("Image mapping changed during lookup; retry lookup")
+
     @_transaction
-    async def _async_forget_keys(self, keys: set[str], *, expected_url: str | None = None) -> None:
-        if expected_url is not None:
-            keys = {key for key in keys if self._mapped_url(key) == expected_url}
-        keys = {key for key in keys if not self.reserved(key, (self._mapped_url(key) or ""))}
+    async def _async_forget_keys(self, missing: dict[str, MappingEntry]) -> None:
+        self._check_missing(missing)
+        keys = [key for key, entry in missing.items() if not self.reserved(key, entry["image_url"])]
         if not keys:
             return
         for key in keys:
@@ -502,9 +503,13 @@ class ActivityImageCache:
                 directory = open_root(Path(self.hass.config.path(*directory_parts)))
                 try:
                     return stat.S_ISREG(os.stat(filename, dir_fd=directory, follow_symlinks=False).st_mode)
+                except OSError as exc:
+                    if exc.errno == errno.ENAMETOOLONG:
+                        return False
+                    raise
                 finally:
                     os.close(directory)
-            except (OSError, ValueError):
+            except (FileNotFoundError, ValueError):
                 return False
         return await self.hass.async_add_executor_job(exists)
 
@@ -571,11 +576,7 @@ class ActivityImageCache:
             raise MappingConflict("The title mapping changed; refresh before accepting")
         if current and asset_url(current) != asset_url(url) and not replace:
             raise MappingConflict("The title is already linked; confirm replacement")
-        self._entries[key] = {
-            "title": title.strip(), "image_url": url,
-            "tokens": sorted(_title_tokens(key)), "last_used_at": time.time(),
-        }
-        self._rebuild_token_index()
+        self._remember_mapping(title, url, key)
         await self._async_save()
 
     @_transaction

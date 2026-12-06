@@ -1,4 +1,4 @@
-"""Real HA 2026.11 auth/HTTP/WS/reload smoke in a disposable local process.
+"""HA Core 2026.12.0 / Python 3.14.10 auth/HTTP/WS/reload smoke in a disposable local process.
 
 Run with .venv/bin/python tests/smoke_library_ha.py. No live HA or AI calls.
 """
@@ -286,7 +286,8 @@ async def stopping_writes_never_commit_after_reported_failure():
 
 
 async def run():
-    assert __version__ in {"2026.11.0", "2026.11.3"}, __version__
+    assert __version__ == "2026.12.0", __version__
+    assert sys.version_info == (3, 14, 10, "final", 0), sys.version
     await stopping_writes_never_commit_after_reported_failure()
     with tempfile.TemporaryDirectory(prefix="activity-library-smoke-") as directory:
         hass: Any = HomeAssistant(directory)
@@ -508,6 +509,10 @@ async def run():
                 assert not invalid["success"] and invalid["error"]["code"] == "invalid_format", invalid
             assert not (await command(admin_ws, "get", image_id="../../private"))["success"]
             assert (await command(admin_ws, "link", image_id=image_id, title="Selected Activity"))["success"]
+            exact = await command(admin_ws, "list", exact_title="SELECTED ACTIVITY!")
+            assert [item["image_url"] for item in exact["result"]["items"]] == [image_url]
+            partial = await command(admin_ws, "list", exact_title="Selected")
+            assert partial["result"]["items"] == []
             others = await command(admin_ws, "list")
             other_id = next(item["id"] for item in others["result"]["items"] if item["id"] != image_id)
             conflict = await command(admin_ws, "link", image_id=other_id, title="Selected Activity")
@@ -685,7 +690,8 @@ async def run():
             await user_ws.close()
             assert await async_unload_entry(hass, entry)
         await hass.async_stop()
-        print("HA_2026_11_LIBRARY_SMOKE_PASS: real bearer/WS auth, schema bounds, conflict, protected bytes, reload registrations; no AI calls")
+        print(f"HA_LIBRARY_SMOKE_PASS ha={__version__} python={sys.version.split()[0]}: "
+              "real bearer/WS auth, schema bounds, conflict, protected bytes, reload registrations; no live AI calls")
         if not bundle.exists():
             print("Bundle content not checked: frontend lane has not supplied the file yet; exact static route verified")
 

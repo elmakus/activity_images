@@ -1,10 +1,11 @@
-"""Real Home Assistant Core 2026.11.0 action-registry smoke test.
+"""Real Home Assistant Core 2026.12.0 / Python 3.14.10 action-registry smoke test.
 
 No connected Home Assistant modified; no real AI provider calls.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -19,6 +20,7 @@ from homeassistant.config_entries import ConfigEntries  # noqa: E402
 from homeassistant.core import CoreState, HomeAssistant, SupportsResponse  # noqa: E402
 from homeassistant.exceptions import HomeAssistantError  # noqa: E402
 from homeassistant.helpers import entity_registry as er  # noqa: E402
+from homeassistant.util.file import WriteError, write_utf8_file_atomic  # noqa: E402
 
 from custom_components.activity_images import (  # noqa: E402
     async_setup,
@@ -147,7 +149,44 @@ async def run():
                 blocking=True, return_response=True,
             )
             assert second["reused"] is True
-            assert len(provider_calls) == 1
+            cache = entry.runtime_data.cache
+            missing_title = "Green Waste Collections"
+            missing_url = "/local/activity_images/absent.png"
+            await cache.async_remember(missing_title, missing_url)
+            before = cache.entries()
+            store_path = Path(cache._store.path)
+            saved = await hass.async_add_executor_job(store_path.read_bytes)
+            assert await cache.async_find(missing_title, similar=False, touch=False, prune=False) is None
+            assert cache.exact(missing_title) == missing_url
+
+            def fail_cache_write(filename, *args, **kwargs):
+                if filename == cache._store.path:
+                    raise WriteError("Synthetic cache write failure")
+                return write_utf8_file_atomic(filename, *args, **kwargs)
+
+            for query, target, fault in (
+                ("Green Waste Collection", "custom_components.activity_images.image_cache.open_root",
+                 PermissionError("Temporary inspection failure")),
+                (missing_title, "homeassistant.helpers.storage.write_utf8_file_atomic", fail_cache_write),
+            ):
+                with patch(target, side_effect=fault):
+                    try:
+                        await hass.services.async_call(
+                            "activity_images", "resolve_images", {"titles": [query], "enqueue_missing": True},
+                            blocking=True, return_response=True,
+                        )
+                    except HomeAssistantError as exc:
+                        assert exc.translation_key == "local_storage_failed"
+                        assert isinstance(exc.__cause__, OSError)
+                    else:
+                        raise AssertionError(f"Resolution hid a local storage failure for {query}")
+                assert cache.entries() == before
+                assert await hass.async_add_executor_job(store_path.read_bytes) == saved
+
+            assert await cache.async_find(missing_title, similar=False) is None
+            assert cache.exact(missing_title) is None
+            envelope = json.loads(await hass.async_add_executor_job(store_path.read_bytes))
+            assert envelope["data"]["entries"] == cache.entries()
             found = await hass.services.async_call(
                 "activity_images", "resolve_images",
                 {"titles": ["Green Waste Collection"], "enqueue_missing": False},
@@ -155,6 +194,7 @@ async def run():
             )
             assert found["images"]["Green Waste Collection"] == first["image_url"]
             assert found["image_metadata"]["Green Waste Collection"]["height"] == 512
+            assert len(provider_calls) == 1
             from custom_components.activity_images.diagnostics import async_get_config_entry_diagnostics
             diagnostics = await async_get_config_entry_diagnostics(hass, entry)
             assert diagnostics["runtime_loaded"] and diagnostics["mappings"] == 1
@@ -172,6 +212,8 @@ async def run():
             else:
                 raise AssertionError("Service should reject calls after unload")
 
-        print("ACTUAL_HA_2026_11_CALENDAR_SMOKE_PASS", len(provider_calls), first["image_url"])
+        from homeassistant.const import __version__
+        print(f"ACTUAL_HA_CALENDAR_SMOKE_PASS ha={__version__} python={sys.version.split()[0]}",
+              len(provider_calls), first["image_url"])
 
 asyncio.run(run())

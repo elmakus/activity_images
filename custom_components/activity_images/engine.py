@@ -158,7 +158,8 @@ class ActivityImageGenerator:
 
             # Executor writes cannot be cancelled: finish and journal paid results before unload.
             (saved, image_url), cancelled = await async_drain(persist_result())
-            if cancelled:
+            # The ordinary review queue still needs the URL of its committed candidate.
+            if cancelled and (remember or deletion is not None):
                 raise asyncio.CancelledError
             if remember and self.image_saved_callback is not None:
                 try:
@@ -166,9 +167,10 @@ class ActivityImageGenerator:
                 except Exception:
                     _LOGGER.exception("Unable to notify library about saved image")
             _LOGGER.debug("Generated activity illustration for %s", title)
+            revised_prompt = response.get("revised_prompt")
             return {
                 "title": title, "image_url": image_url, "reused": False,
                 "background_status": saved.background_status,
                 "qa_url": saved.qa_url,
-                "revised_prompt": instructions,
+                "revised_prompt": revised_prompt if isinstance(revised_prompt, str) and revised_prompt else instructions,
             }

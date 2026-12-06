@@ -34,7 +34,7 @@ from .const import (
     MAX_TRACKED_TITLES,
 )
 from .engine import GenerationSuppressed
-from .image_cache import ActivityImageCache, normalize_title
+from .image_cache import ActivityImageCache, MappingConflict, normalize_title
 from .image_queue import ActivityImageQueue, CalendarSource
 from .settings import calendar_identity
 from .settings_schema import calendar_auto_ids
@@ -145,6 +145,7 @@ class ActivityCalendarAdapter:
         self.images: dict[str, str] = {}
         self.last_scan: str | None = None
         self.last_error: str | None = None
+        self.display_error: str | None = None
         self._listeners: set[Callable[[], None]] = set()
         self._unsubscribers: list[Callable[[], None]] = []
         self._state_unsubscribe: Callable[[], None] | None = None
@@ -510,6 +511,8 @@ class ActivityCalendarAdapter:
                 if not wanted:
                     wanted = {title for titles in self.calendar_titles.values() for title in titles}
                 self.images = {title: url for title, url in self.images.items() if title in wanted}
+                if not wanted:
+                    self.display_error = None
                 if self._state_unsubscribe:
                     self._state_unsubscribe()
                     self._state_unsubscribe = None
@@ -798,6 +801,7 @@ class ActivityCalendarAdapter:
                                 "identity": current_identity,
                             }
                     self.images = display_images
+                    self.display_error = None
                     if len(fetch_errors) == 1:
                         self._scan_failed(next(iter(fetch_errors.values())), allow_generation=allow_generation)
                     else:
@@ -844,6 +848,7 @@ class ActivityCalendarAdapter:
                 self.images = images
                 self.last_scan = now.isoformat()
                 self.last_error = None
+                self.display_error = None
                 self._scan_in_progress = False
                 self._notify()
                 if allow_generation and not self._closed and not self._generation_suppressed and not truncated:
@@ -888,23 +893,34 @@ class ActivityCalendarAdapter:
     async def _drain_reconciles(self) -> None:
         while not self._closed:
             self._reconcile_needed = False
-            await self.async_reconcile()
+            await self.async_reconcile(display_only=True)
             if not self._reconcile_needed:
                 break
 
-    async def async_reconcile(self) -> None:
+    async def async_reconcile(self, *, display_only: bool = False) -> None:
         async with self._lock:
             if self._closed:
                 return
             wanted = list(dict.fromkeys(
                 title for titles in self.display_titles_map().values() for title in titles
             ))
-            # No calendar query; cover display keys only.
-            if not wanted and not self.images:
-                return
-            images = await self.cache.async_find_many(wanted) if wanted else {}
-            if not self._closed and images != self.images:
+            if display_only:
+                images: dict[str, str] = {}
+                try:
+                    for title in wanted:
+                        if url := await self.cache.async_find(title, touch=False, prune=False):
+                            images[title] = url
+                except (OSError, MappingConflict):
+                    if not self._closed and self.display_error is None:
+                        self.display_error = "Calendar image refresh failed; showing the last known images. Refresh coverage to retry."
+                        self._notify()
+                    return
+            else:
+                # Confirmed cleanup relies on lookup and persistence failures propagating.
+                images = await self.cache.async_find_many(wanted) if wanted else {}
+            if not self._closed and (images != self.images or self.display_error is not None):
                 self.images = images
+                self.display_error = None
                 self._notify()
 
     def status(self) -> CalendarStatus:
@@ -913,7 +929,7 @@ class ActivityCalendarAdapter:
             "tracked_titles": sum(len(items) for items in self.display_titles_map().values()),
             "images": len(self.images),
             "last_scan": self.last_scan,
-            "error": self.last_error or self._ignore_error,
+            "error": self.last_error or self._ignore_error or self.display_error,
             "ignore_error": self._ignore_error,
             "automatic_generation": bool(calendar_auto_ids(self.settings)),
             "complete": not self._demand_truncated and not self.coverage_stale(),

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 from copy import deepcopy
 from types import SimpleNamespace
@@ -49,6 +50,65 @@ async def settled(deletions):
 async def select(deletions, names, regenerate=False):
     plan = await deletions.async_plan([deletions.library.image_id(name) for name in names])
     return plan, await deletions.async_delete(plan["token"], regenerate, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_fuzzy", [False, True], ids=["missing-exact", "missing-exact-and-fuzzy"])
+async def test_plan_and_lookup_skip_missing_matches(ha, configured, missing_fuzzy):
+    cache, _ = configured
+    title = "Activity test"
+    winner = "/local/activity_images/rest.png?v=2"
+    picture(ha, "rest.png")
+    picture(ha, "best.png")
+    await cache.async_remember_many([
+        {"title": "Activity rest", "image_url": winner},
+        {"title": "Activity best", "image_url": "/local/activity_images/best.png"},
+        {"title": title, "image_url": "/local/home_tasks/absent.png"},
+    ])
+    if missing_fuzzy:
+        await cache.async_remember("Activity tests", "/local/activity_images/absent.png")
+    deletions = manager(ha, configured, [title])
+    before = cache.entries()
+    generation = cache._save_generation
+    plan = await deletions.async_plan([deletions.library.image_id("rest.png")])
+    assert plan["items"][0]["needed_titles"] == [title]
+    assert not plan["items"][0]["safe_without_regeneration"]
+    assert plan["replacement_requests"] == 1
+    assert await cache.async_find(title, touch=False, prune=False) == winner
+    assert cache.entries() == before and cache._save_generation == generation
+    assert await cache.async_find(title) == winner
+    assert cache.entries() == {key: before[key] for key in ("activity best", "activity rest")}
+    assert cache._save_generation == generation + 1
+    assert not ha.services.calls
+
+
+@pytest.mark.asyncio
+async def test_late_inspection_error_preserves_mappings_and_stops_enqueue(ha, configured, monkeypatch):
+    cache, _ = configured
+    title = "Activity test"
+    image = picture(ha, "existing.png")
+    live = "/local/activity_images/existing.png?v=1"
+    await cache.async_remember(title, "/local/home_tasks/absent.png")
+    await cache.async_remember("Activity tests", live)
+    deletions = manager(ha, configured, [title])
+    before, saved = cache.entries(), deepcopy(ha.saved)
+    open_root = behavior.cache_module.open_root
+
+    def inspect(root):
+        if root == image.parent:
+            raise OSError(errno.EIO, "Temporary inspection failure")
+        return open_root(root)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(behavior.cache_module, "open_root", inspect)
+        with pytest.raises(OSError, match="Temporary inspection failure"):
+            await deletions.async_plan([deletions.library.image_id(image.name)])
+        with pytest.raises(OSError, match="Temporary inspection failure"):
+            await deletions.queue.async_resolve([title], enqueue_missing=True)
+    assert cache.entries() == before and ha.saved == saved
+    assert not deletions.queue.status()["jobs"] and not ha.services.calls
+    assert image.is_file()
+    assert await cache.async_find(title) == live
 
 
 @pytest.mark.asyncio

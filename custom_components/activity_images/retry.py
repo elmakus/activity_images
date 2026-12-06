@@ -5,7 +5,11 @@ import asyncio
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import logging
+import sys
 from typing import Awaitable, Callable, Iterator, TypeVar
+
+from aiohttp import ClientConnectionError, ClientResponseError
+from homeassistant.exceptions import HomeAssistantError
 
 _LOGGER = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -22,27 +26,52 @@ def _chain(exc: BaseException) -> Iterator[BaseException]:
             break
         seen.add(id(current))
         yield current
-        current = current.__cause__ or current.__context__
+        cause = current.__cause__
+        if (
+            cause is None
+            and current.__suppress_context__
+            and type(current) is HomeAssistantError
+            and current.translation_domain == "ai_task_cli_proxy"
+            and current.translation_key == "generation_http_status"
+            and current.translation_placeholders == {"status": "429"}
+            and isinstance(current.__context__, ClientResponseError)
+            and current.__context__.status == 429
+        ):
+            # CLIProxyAPI 0.5.0 raises its generation HTTP error from None.
+            cause = current.__context__
+        current = cause
 
 
-def _status(exc: BaseException) -> int | None:
+def _statuses(exc: BaseException) -> Iterator[int]:
     for candidate in (exc, getattr(exc, "response", None)):
         if candidate is None:
             continue
         for field in ("status", "status_code"):
             value = getattr(candidate, field, None)
             if isinstance(value, int) and not isinstance(value, bool):
-                return value
-    return None
+                yield value
 
 
 def _transient(exc: BaseException) -> bool:
+    # A Cloud exception implies the optional SDK is already loaded.
+    cloud_llm = sys.modules.get("hass_nabucasa.llm")
     for item in _chain(exc):
-        status = _status(item)
-        if status is not None:
-            # A timeout, disconnect or 5xx can follow accepted billable work.
-            # Only an explicit 429 rejection authorizes an automatic retry.
-            return status == 429
+        if isinstance(item, (TimeoutError, ConnectionError, ClientConnectionError, asyncio.CancelledError)):
+            return False
+        if type(item) is getattr(cloud_llm, "LLMServiceError", None):
+            # Fetching an already generated image can itself return 429.
+            return False
+        statuses = set(_statuses(item))
+        if type(item) is getattr(cloud_llm, "LLMRateLimitError", None):
+            if not isinstance(item.__cause__, ClientResponseError) or statuses - {429}:
+                return False
+            continue  # Check the generation HTTP response itself.
+        if statuses == {429}:
+            if item.__cause__ is None:
+                return True
+        elif statuses or type(item) not in (Exception, RuntimeError, HomeAssistantError):
+            # Only a plain wrapper can relay a rejection without a status of its own.
+            return False
     return False
 
 

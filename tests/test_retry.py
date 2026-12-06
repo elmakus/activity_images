@@ -2,22 +2,13 @@
 from __future__ import annotations
 
 import asyncio
-from importlib.util import module_from_spec, spec_from_file_location
-from pathlib import Path
-import sys
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
 
-MODULE_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "custom_components" / "activity_images" / "retry.py"
-)
-spec = spec_from_file_location("activity_images_retry_spec", MODULE_PATH)
-assert spec is not None and spec.loader is not None
-retry = module_from_spec(spec)
-sys.modules[spec.name] = retry
-spec.loader.exec_module(retry)
+from test_behavior import MockHomeAssistantError
+from custom_components.activity_images import retry
 
 
 class ProviderHttpError(Exception):
@@ -138,8 +129,9 @@ async def test_retry_after_header_is_respected_and_bounded(delays):
     assert delays == [17, 120.0]
 
 
+@pytest.mark.parametrize("wrapper", [RuntimeError, MockHomeAssistantError])
 @pytest.mark.asyncio
-async def test_wrapped_provider_error_is_recognized(delays):
+async def test_wrapped_provider_error_is_recognized(wrapper, delays):
     count = 0
 
     async def operation():
@@ -149,11 +141,29 @@ async def test_wrapped_provider_error_is_recognized(delays):
             try:
                 raise ProviderHttpError(429, {"Retry-After": "9"})
             except ProviderHttpError as exc:
-                raise RuntimeError("HA wrapped provider error") from exc
+                raise wrapper("Wrapped provider error") from exc
         return count
 
     assert await retry.async_retry_transient(operation) == 2
     assert delays == [9]
+
+
+@pytest.mark.parametrize(("error", "link", "previous"), [
+    pytest.param(RuntimeError(), "__context__", ProviderHttpError(429), id="incidental-rejection"),
+    pytest.param(TimeoutError(), "__cause__", ProviderHttpError(429), id="timeout"),
+    pytest.param(aiohttp.ServerDisconnectedError(), "__cause__", ProviderHttpError(429), id="disconnect"),
+    pytest.param(aiohttp.ClientPayloadError(), "__cause__", ProviderHttpError(429), id="incomplete-response"),
+    pytest.param(ProviderHttpError(429), "__cause__", ProviderHttpError(503), id="server-error"),
+    pytest.param(ProviderHttpError(429), "__cause__", asyncio.CancelledError(), id="interruption"),
+])
+@pytest.mark.asyncio
+async def test_uncertain_outcome_is_not_a_confirmed_rejection(error, link, previous, delays):
+    setattr(error, link, previous)
+    provider = AsyncMock(side_effect=error)
+    with pytest.raises(type(error)):
+        await retry.async_retry_transient(provider)
+    provider.assert_awaited_once_with()
+    assert delays == []
 
 
 @pytest.mark.asyncio
@@ -214,6 +224,9 @@ def test_response_status_and_wrapped_header():
     assert retry._transient(outer)
     assert retry._retry_after_seconds(outer) == 7
     outer.response.status_code = True
+    assert not retry._transient(outer)
+    outer.status = 429
+    outer.response.status_code = 503
     assert not retry._transient(outer)
 
 

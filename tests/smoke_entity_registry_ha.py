@@ -44,7 +44,7 @@ async def check(existing: bool) -> None:
         with patch.object(manager, "async_setup", AsyncMock(return_value=True)):
             await manager.async_add(entry)
         entry.runtime_data = SimpleNamespace(calendar=SimpleNamespace(
-            images={}, rules=[], calendars=(), auto_generate=False, last_scan=None, last_error=None,
+            images={}, rules=[], calendars=(), auto_generate=False, last_scan=None, last_error=None, display_error=None,
             status=lambda: {"tracked_titles": 0}, add_listener=lambda _: lambda: None))
         registry = er.async_get(hass)
         if existing:

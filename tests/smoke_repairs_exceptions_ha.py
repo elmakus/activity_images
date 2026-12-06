@@ -5,10 +5,15 @@ import asyncio
 import json
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
+from aiohttp import ClientResponseError
+from hass_nabucasa.api import CloudApiError, api_exception_handler
+from hass_nabucasa.llm import LLMRateLimitError, LLMServiceError
+from hass_nabucasa.llm.handler import llm_http_exception_handler
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,11 +27,67 @@ from homeassistant.helpers import entity_registry as er, issue_registry as ir, t
 
 from custom_components.activity_images import async_setup, async_setup_entry, async_unload_entry  # noqa: E402
 from custom_components.activity_images.const import CONF_AI_ENTITY, CONF_REFERENCE_MEDIA_ID, DOMAIN  # noqa: E402
+from custom_components.activity_images.retry import async_retry_transient  # noqa: E402
 from custom_components.activity_images.settings import read_settings, save_settings  # noqa: E402
 from smoke_library_ha import prepare_http  # noqa: E402
 
 
+async def native_provider_retries():
+    request = SimpleNamespace(real_url="https://provider.invalid/image")
+    limited = ClientResponseError(request, (), status=429, headers={"Retry-After": "17"})
+    unavailable = ClientResponseError(request, (), status=503)
+
+    async def cloud(map_error, cause):
+        @map_error
+        async def request_image():
+            raise cause
+
+        try:
+            await request_image()
+        except (LLMRateLimitError, LLMServiceError) as err:
+            raise HomeAssistantError("Cloud image task failed") from err
+
+    def proxy(cause, *, domain="ai_task_cli_proxy", key="generation_http_status", status="429", suppress=True):
+        try:
+            raise cause
+        except Exception:
+            error = HomeAssistantError(
+                "Proxy image task failed", translation_domain=domain,
+                translation_key=key, translation_placeholders={"status": status},
+            )
+            if suppress:
+                raise error from None
+            raise error
+
+    download = api_exception_handler(LLMServiceError)
+    for failure, attempts in (
+        (partial(cloud, llm_http_exception_handler, limited), 3),
+        (partial(cloud, download, limited), 1),
+        (partial(cloud, download, CloudApiError("download", status=429)), 1),
+        (partial(cloud, llm_http_exception_handler, unavailable), 1),
+        (partial(cloud, llm_http_exception_handler, LLMRateLimitError("missing response", status=429)), 1),
+        (partial(proxy, limited), 3),
+        (partial(proxy, limited, key="generation_connection"), 1),
+        (partial(proxy, limited, domain="other"), 1),
+        (partial(proxy, limited, status="503"), 1),
+        (partial(proxy, unavailable), 1),
+        (partial(proxy, TimeoutError()), 1),
+        (partial(proxy, limited, suppress=False), 1),
+    ):
+        provider = AsyncMock(side_effect=failure)
+        with patch.object(asyncio, "sleep", new_callable=AsyncMock) as sleep:
+            try:
+                await async_retry_transient(provider)
+            except HomeAssistantError:
+                pass
+            else:
+                raise AssertionError("Expected provider failure")
+        assert provider.await_count == attempts, failure
+        assert sleep.await_args_list == [call(17)] * (attempts - 1), failure
+
+
 async def run():
+    await native_provider_retries()
     with tempfile.TemporaryDirectory(prefix="activity-repairs-native-") as directory:
         hass = HomeAssistant(directory)
         Path(directory, "custom_components").mkdir()

@@ -66,9 +66,7 @@ test("Settings edit a snapshot, save once and run passive diagnostics", async ()
   window.happyDOM.abort();
 });
 
-test("Calendar parsing and prompt preview treat braces and HTML as inert text", async () => {
-  const {parseCalendars} = await import(location("controls.mjs"));
-  assert.deepEqual(parseCalendars("calendar.one,\n calendar.two\n"), ["calendar.one","calendar.two"]);
+test("Prompt preview treats braces and HTML as inert text", async () => {
   const window = new Window();
   global.document = window.document;
   const {renderPrompt} = await import(location("prompt-view.mjs"));

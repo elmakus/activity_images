@@ -176,12 +176,16 @@ test('outcome unknown is never replayed; paid submission blocked until status re
 });
 
 test('candidate review old/new, accept conflicts leave candidate and errors visible; discard never deletes', async (t) => {
-  const { panel, commands } = setup(t, (r) => r.type.endsWith('/accept') ? Promise.reject({ code: 'conflict', message: 'Mapping changed; refresh first' }) : undefined);
+  const { panel, commands, images } = setup(t, (r) => {
+    if (r.type.endsWith('/list') && r.exact_title === 'READ') return listing([item('current', ['Read'])]);
+    if (r.type.endsWith('/accept')) return Promise.reject({ code: 'conflict', message: 'Mapping changed; refresh first' });
+  });
   await tick();
-  const candidate = { id: 'candidate', title: 'Read', state: 'review', image_id: 'new', image_url: item('new').image_url };
+  const candidate = { id: 'candidate', title: 'READ', state: 'review', image_id: 'new', image_url: item('new').image_url };
   await panel._review(candidate);
   await tick();
   assert.equal(panel._dialog.querySelectorAll('img').length, 2);
+  assert.ok(images.some(({ path }) => path === item('current').image_url));
   findButton(panel._dialog, 'Accept for this title').click();
   await tick();
   assert.ok(panel._dialog.open);
@@ -274,6 +278,7 @@ test('loading/error/empty states and successful candidate acceptance refresh lib
   await tick();
   assert.match(panel._listStatus.textContent, /No images found/);
   await panel._review({ id: 'candidate', title: 'Walk', image_url: item('new').image_url });
+  assert.match(panel._dialog.textContent, /No exact current association found/);
   const count = commands('list').length;
   findButton(panel._dialog, 'Accept for this title').click();
   await tick();
@@ -493,13 +498,38 @@ test('manual failures do not duplicate normalized legacy errors or expose an inv
   assert.equal(commands('retry').at(-1).title, undefined);
 });
 
+test('failed background history leaves running and waiting retries visible', async (t) => {
+  const { panel, commands } = setup(t, (r) => r.type.endsWith('/jobs') ? jobs([
+    { id: 'old-run', title: 'Run', key: 'run', kind: 'background', state: 'failed', error: 'Timed out' },
+    { id: 'old-walk', title: 'Walk', key: 'walk', kind: 'background', state: 'failed', error: 'Timed out' },
+  ], { active: true, current: 'run', pending: ['Walk'], retry_blocked: ['Walk'] }) : undefined);
+  findButton(panel.shadowRoot, 'Queue & history').click();
+  await tick();
+  const rows = [...panel._queue.querySelectorAll('article')].map((card) =>
+    `${card.querySelector('h3').textContent}: ${card.querySelector('p').textContent}`);
+  assert.deepEqual(rows.sort(), [
+    'Run: background · failed',
+    'Walk: Background job · pending',
+    'Walk: background · failed',
+    'run: Background job · running',
+  ]);
+  findButton(panel._queue, 'Cancel waiting').click();
+  assert.equal(panel._dialog.open, true);
+  assert.equal(commands('cancel').length, 0);
+  findButton(panel._dialog, 'Cancel waiting job').click();
+  await tick();
+  assert.deepEqual(structuredClone(commands('cancel')), [{ type: 'activity_images/library/cancel', titles: ['Walk'] }]);
+});
+
 test('cleared legacy retry barriers remain actionable and background history retries by title', async (t) => {
   const { panel, commands } = setup(t, (r) => r.type.endsWith('/jobs') ? jobs([
     { id: 'background-id', title: 'Background Failure', kind: 'background', state: 'failed', error: null },
-  ], { retry_blocked: ['Background Failure', 'Older Failure'] }) : undefined);
+  ], { pending: ['Waiting Retry'], retry_blocked: ['Background Failure', 'Older Failure', 'Waiting Retry'] }) : undefined);
   await tick();
   assert.match(panel._queue.textContent, /Older Failure/);
   const cards = [...panel._queue.querySelectorAll('article')];
+  const waiting = cards.filter((card) => card.querySelector('h3').textContent === 'Waiting Retry');
+  assert.deepEqual(waiting.map((card) => card.querySelector('p').textContent), ['Background job · pending']);
   const background = cards.find((card) => card.textContent.includes('Background Failure'));
   findButton(background, 'Retry…').click();
   panel._dialog.querySelector('input[type="checkbox"]').checked = true;
@@ -744,10 +774,11 @@ test('deletion replacement jobs cannot bypass their operation through generic ca
   const { panel } = setup(t, (r) => r.type.endsWith('/jobs') ? jobs([
     { id: 'managed', title: 'Read', kind: 'manual', state: 'review', operation_id: 'op', image_id: 'one', thumbnail_url: item().thumbnail_url },
     { id: 'failed-managed', title: 'Study', kind: 'manual', state: 'failed', operation_id: 'op' },
-  ]) : undefined);
+    { id: 'waiting-managed', title: 'Write', kind: 'manual', state: 'pending', operation_id: 'op' },
+  ], { pending: ['Write'] }) : undefined);
   await tick();
   assert.match(panel._queue.textContent, /deletion replacement/);
-  assert.ok(![...panel._queue.querySelectorAll('button')].some((b) => ['Review candidate', 'Retry…'].includes(b.textContent)));
+  assert.ok(![...panel._queue.querySelectorAll('button')].some((b) => ['Review candidate', 'Retry…', 'Cancel waiting'].includes(b.textContent)));
 });
 
 test('unchanged job status recovery mounts visible previews after a connection loss from the library', async (t) => {

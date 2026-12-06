@@ -34,6 +34,7 @@ _ID = p.All(str, p.Length(min=1, max=128))
 _SCHEMAS: dict[str, dict[Any, Any]] = {
     "list": {
         p.Optional("query", default=""): p.All(str, p.Length(max=255)),
+        p.Optional("exact_title"): _TITLE,
         p.Optional("filter", default="all"): p.In(["all", "linked", "unlinked", "generated"]),
         p.Optional("offset", default=0): p.All(int, p.Range(min=0)),
         p.Optional("limit", default=48): p.All(int, p.Range(min=1, max=96)),
@@ -73,7 +74,7 @@ async def _dispatch(hass: HomeAssistant, command: str, args: dict[str, Any]) -> 
             await runtime.cache.async_link(title, url, replace=args["replace"])
         else:
             await runtime.cache.async_unlink(title, url)
-        await runtime.calendar.async_reconcile()
+        await runtime.calendar.async_reconcile(display_only=True)
         return {"title": title, "image_url": url, "linked": command == "link"}
     if command == "generate":
         return await library.async_generate(queue, **args)
@@ -111,7 +112,7 @@ async def _dispatch(hass: HomeAssistant, command: str, args: dict[str, Any]) -> 
             await library.async_url(library.image_id(result.split("?", 1)[0].rsplit("/", 1)[-1]))
         response = await queue.async_accept(args["job_id"])
         library.invalidate()
-        await runtime.calendar.async_reconcile()
+        await runtime.calendar.async_reconcile(display_only=True)
         return response
     if command == "discard":
         return await queue.async_discard(args["job_id"])

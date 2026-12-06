@@ -71,11 +71,10 @@ class DeletionPlan(TypedDict):
 
 class SavedPlan(TypedDict, total=False):
     expires_at: float
-    plan: DeletionPlan
+    plan: list[str]  # Reviewed image IDs; confirmation rebuilds the evidence.
     signature: str
     retry: str
     snapshot: DeletionOperation
-    replacement_requests: int
     recoveries: dict[str, dict[str, RecoveredCandidate]]
     blocked: dict[str, str]
     invalid_candidates: dict[str, list[str]]
@@ -284,7 +283,8 @@ class ActivityImageDeletions:
             plan = await self._snapshot_plan(image_ids)
             token = uuid4().hex
             # Plans are short-lived review capabilities, never a durable authorization.
-            self._remember_plan(token, {"plan": plan, "signature": self._signature(plan)})
+            reviewed_ids = [item["id"] for item in plan["items"]]
+            self._remember_plan(token, {"plan": reviewed_ids, "signature": self._signature(plan)})
             result: dict[str, object] = {"token": token, "items": [{"id": item["id"], "filename": item["filename"],
                        "files": item["files"], "titles": item["titles"], "needed_titles": item["needed_titles"],
                        "safe_without_regeneration": item["safe_without_regeneration"], "blocked_reason": item["blocked_reason"]}
@@ -312,7 +312,7 @@ class ActivityImageDeletions:
             if not saved:
                 raise MappingConflict("Deletion plan expired; review a fresh plan")
             async with self.cache._write_lock:
-                plan = await self._snapshot_plan([item["id"] for item in saved["plan"]["items"]])
+                plan = await self._snapshot_plan(saved["plan"])
                 if self._signature(plan) != saved["signature"]:
                     raise MappingConflict("Deletion plan is stale; review a fresh plan")
                 if any(item["blocked_reason"] for item in plan["items"]):
@@ -412,7 +412,7 @@ class ActivityImageDeletions:
             count = sum(len(set(map(normalize_title, item["needed_titles"])) - (set(item["candidates"]) - set(invalid_candidates.get(item["id"], []))) - set(recoveries.get(item["id"], {})))
                         for item in operation["items"] if item["state"] not in {"done", "abandoned", "cleanup", "cleanup_failed"})
             token = uuid4().hex
-            self._remember_plan(token, {"retry": operation_id, "snapshot": deepcopy(operation), "replacement_requests": count,
+            self._remember_plan(token, {"retry": operation_id, "snapshot": deepcopy(operation),
                                         "recoveries": recoveries, "blocked": blocked, "invalid_candidates": invalid_candidates})
             items = []
             for item in operation["items"]:

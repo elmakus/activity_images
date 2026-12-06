@@ -134,7 +134,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 str(exc), translation_domain=DOMAIN,
                 translation_key="confirm_replacement" if str(exc) == "The title is already linked; confirm replacement" else "mapping_conflict",
             ) from exc
-        await runtime.calendar.async_reconcile()
+        await runtime.calendar.async_reconcile(display_only=True)
         return {"title": title, "image_url": url, "linked": True}
 
     async def forget(call: ServiceCall) -> ServiceResponse:
@@ -144,7 +144,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             raise ServiceValidationError("Specify a title or image_url to forget", translation_domain=DOMAIN, translation_key="forget_requires_target")
         runtime = _get_runtime(hass)
         removed = await runtime.cache.async_forget(title=title, url=image_url)
-        await runtime.calendar.async_reconcile()
+        await runtime.calendar.async_reconcile(display_only=True)
         return {"removed": removed}
 
     def register(name: str, handler: Callable[[ServiceCall], Awaitable[ServiceResponse]], *, supports_response: SupportsResponse, schema: vol.Schema = vol.Schema({}, extra=vol.PREVENT_EXTRA)) -> None:

@@ -51,7 +51,7 @@ rules:
     comment: No credentials stored by Activity Images; authentication belongs to the selected AI Task integration.
   test-coverage:
     status: done
-    comment: All 27 modules exceed 95% statement coverage, config_flow 100%, on HA 2026.11.0 and 2026.11.3; CI enforces exact counts.
+    comment: Native CI compares exact statement counts; config_flow must reach 100% and each other module must exceed 95%.
   # Gold
   diagnostics: done
   devices:
@@ -123,4 +123,4 @@ rules:
     comment: No outbound HTTP client; native AI Task and media source handle provider access. aiohttp is used only for authenticated server views.
   strict-typing:
     status: done
-    comment: All 27 integration modules pass mypy 2.4.1 --strict against HA 2026.11.0 and 2026.11.3; both target-version CI jobs enforce it.
+    comment: Native CI runs mypy 2.4.1 --strict --no-incremental on the whole integration against the pinned HA Core.

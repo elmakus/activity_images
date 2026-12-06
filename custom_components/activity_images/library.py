@@ -232,7 +232,8 @@ class ActivityImageLibrary:
             "thumbnail_url": assets.get("thumbnail", assets["master"]),
         }
 
-    async def async_list(self, *, query: str = "", filter: str = "all", offset: int = 0, limit: int = 48, refresh: bool = False) -> LibraryPage:
+    async def async_list(self, *, query: str = "", filter: str = "all", offset: int = 0, limit: int = 48,
+                         refresh: bool = False, exact_title: str | None = None) -> LibraryPage:
         if filter not in {"all", "linked", "unlinked", "generated"} or not 1 <= limit <= 96 or offset < 0 or len(query) > 255:
             raise ValueError("Invalid library query")
         await self.async_inventory(refresh=refresh)
@@ -244,6 +245,9 @@ class ActivityImageLibrary:
             "images": len(items), "linked": linked, "unlinked": len(items) - linked,
             "mappings": len(entries), "storage_bytes": self._storage_bytes, "supported_images": RECOMMENDED_LIBRARY_SIZE,
         }
+        if exact_title is not None:
+            url = asset_url(self.cache.exact(validate_title(exact_title)) or "")
+            items = [item for item in items if ACTIVITY_IMAGE_PREFIX + quote(item["filename"], safe="") == url]
         search = query.casefold().strip()
         items = [item for item in items if (
             filter == "all" or (filter == "linked" and item["linked"])

@@ -358,6 +358,7 @@ async def test_queue_dedupe_persistence_and_cancellation(ha, configured, monkeyp
     assert reloaded.status()["pending"] == accepted
     assert await reloaded.async_cancel(["Odkurzanie"]) == 1
     assert reloaded.status()["pending"] == ["Mycie"]
+    assert await reloaded.async_enqueue(["Odkurzanie"]) == ["Odkurzanie"]
 
 
 @pytest.mark.asyncio
@@ -370,6 +371,50 @@ async def test_queue_processes_jobs(ha, configured):
     assert not queue.status()["pending"]
     assert not queue.status()["failed"]
     assert len(ha.services.calls) == 2
+    await queue.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent_failure", [False, True])
+@pytest.mark.parametrize("has_waiting", [False, True])
+async def test_waiting_work_after_completed_job_save_fails(ha, configured, monkeypatch, persistent_failure, has_waiting):
+    cache, engine = configured
+    queue = queue_module.ActivityImageQueue(ha, engine)
+    await queue.async_setup(start_worker=False)
+    first, waiting = "Pottery", "Cycling"
+    await queue.async_enqueue([first, waiting] if has_waiting else [first])
+    save = queue._store.async_save
+    failures = 0
+
+    async def save_jobs(data):
+        nonlocal failures
+        if data["jobs"][0]["state"] == "completed" and (persistent_failure or not failures):
+            failures += 1
+            raise OSError("Queue storage unavailable")
+        await save(data)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(queue._store, "async_save", save_jobs)
+        queue.start()
+        if persistent_failure:
+            with pytest.raises(OSError, match="Queue storage unavailable"):
+                await asyncio.wait_for(queue._worker, 5)
+            assert failures == 2
+            assert queue.status()["pending"] == ([waiting] if has_waiting else [])
+            assert cache.exact(waiting) is None
+            assert len(ha.services.calls) == 1
+        else:
+            await asyncio.wait_for(queue._worker, 5)
+            assert failures == 1
+            assert queue.status()["pending"] == []
+            if has_waiting:
+                assert cache.exact(waiting)
+            assert len(ha.services.calls) == (2 if has_waiting else 1)
+            saved = await queue._store.async_load()
+            assert saved["jobs"][0]["state"] == "completed"
+            assert saved["pending"] == []
+    assert cache.exact(first)
+    assert queue.status()["jobs"][0]["state"] == "completed"
     await queue.async_shutdown()
 
 
@@ -398,7 +443,8 @@ async def test_queue_provider_error_persists(ha, configured):
 
 
 @pytest.mark.asyncio
-async def test_queue_shutdown_blocks_interrupted_attempt_but_keeps_untouched_pending(ha, configured, monkeypatch):
+@pytest.mark.parametrize("slot_present", [True, False])
+async def test_queue_shutdown_blocks_interrupted_attempt_but_keeps_untouched_pending(ha, configured, monkeypatch, slot_present):
     _, engine = configured
     started = asyncio.Event()
 
@@ -414,12 +460,87 @@ async def test_queue_shutdown_blocks_interrupted_attempt_but_keeps_untouched_pen
     assert queue.status()["current"] == "Poczekaj"
     await queue.async_shutdown()
     restored = queue_module.ActivityImageQueue(ha, engine)
-    # Do not run a restored job while inspecting stored state.
-    restored._kick = lambda: None
-    await restored.async_setup()
+    await restored.async_setup(start_worker=False)
     assert restored.status()["pending"] == ["Untouched pending"]
     assert "poczekaj" in restored._retry_blocked
     assert restored._jobs[0]["state"] == "interrupted"
+
+    assert await restored.async_retry(title="POCZEKAJ") == {"queued": ["POCZEKAJ"]}
+    retry_id = restored._background("POCZEKAJ")["id"]
+    assert retry_id != restored._jobs[0]["id"]
+    await restored.async_shutdown()
+
+    if not slot_present:
+        # An earlier reload may already have written the retry row without its waiting slot.
+        saved = await restored._store.async_load()
+        saved["pending"].remove("POCZEKAJ")
+        await restored._store.async_save(saved)
+    waiting = queue_module.ActivityImageQueue(ha, engine)
+    await waiting.async_setup(start_worker=False)
+    if slot_present:
+        assert waiting.status()["pending"] == ["Untouched pending", "POCZEKAJ"]
+        assert waiting._job(retry_id)["state"] == "pending"
+        assert await waiting.async_cancel(["Poczekaj"]) == 1
+        assert waiting._job(retry_id)["state"] == "cancelled"
+    else:
+        assert waiting.status()["pending"] == ["Untouched pending"]
+        assert waiting._job(retry_id)["state"] == "interrupted"
+    assert await waiting.async_enqueue(["Poczekaj"]) == []
+    assert await waiting.async_retry(title="Poczekaj") == {"queued": ["Poczekaj"]}
+    await waiting.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting_for_queue", [False, True])
+@pytest.mark.parametrize("queue_write_failure", [False, True])
+async def test_unload_during_candidate_save_preserves_review(ha, configured, monkeypatch, waiting_for_queue, queue_write_failure):
+    cache, engine = configured
+    queue = queue_module.ActivityImageQueue(ha, engine)
+    await queue.async_setup()
+    started, release = asyncio.Event(), asyncio.Event()
+    save = cache._store.async_save
+
+    async def finish_save(data):
+        started.set()
+        await release.wait()
+        await save(data)
+
+    monkeypatch.setattr(cache._store, "async_save", finish_save)
+    queue_save = queue._store.async_save
+    queue_failures = 0
+
+    async def save_queue(data):
+        nonlocal queue_failures
+        if queue_write_failure and not queue_failures and data["jobs"][0]["state"] == "review":
+            queue_failures += 1
+            raise OSError("Queue storage unavailable")
+        await queue_save(data)
+
+    monkeypatch.setattr(queue._store, "async_save", save_queue)
+    job = await queue.async_candidate("Pottery")
+    await asyncio.wait_for(started.wait(), 5)
+    if waiting_for_queue:
+        await queue._lock.acquire()
+        release.set()
+        async with engine._lock:
+            # The image is saved but its job still needs the queue lock.
+            asyncio.get_running_loop().call_soon(queue._lock.release)
+    else:
+        asyncio.get_running_loop().call_soon(release.set)
+    await queue.async_shutdown()
+    assert queue_failures == int(queue_write_failure)
+
+    restored = queue_module.ActivityImageQueue(ha, engine)
+    await restored.async_setup()
+    assert restored._job(job["id"])["state"] == "review"
+    assert restored.status()["pending"] == []
+    result = restored.candidate_url(job["id"])
+    assert result and (ha.base / "www" / result.split("?", 1)[0].removeprefix("/local/")).is_file()
+    assert cache.exact("Pottery") is None
+    assert (await restored.async_accept(job["id"]))["state"] == "accepted"
+    assert cache.exact("Pottery") == result
+    assert len(ha.services.calls) == 1
+    await restored.async_shutdown()
 
 
 @pytest.mark.asyncio
@@ -670,16 +791,36 @@ async def test_existing_image_normalizer_creates_derived_files(ha):
 
 
 @pytest.mark.asyncio
-async def test_cancelling_failed_retry_clears_failure_marker(ha, configured, monkeypatch):
-    _, engine = configured
+async def test_cancelling_failed_retry_preserves_block_after_reload(ha, configured):
+    cache, engine = configured
+    ha.saved["activity_images_jobs"] = {
+        "failed": {"powtorka": "Network unavailable", "other": "Earlier failure"},
+    }
     queue = queue_module.ActivityImageQueue(ha, engine)
-    monkeypatch.setattr(queue, "_kick", lambda: None)
-    await queue.async_setup()
-    await queue.async_enqueue(["Powtorka"])
-    queue._failed["powtorka"] = "Network unavailable"
-    assert await queue.async_cancel(["Powtorka"]) == 1
-    assert not queue.status()["failed"]
+    await queue.async_setup(start_worker=False)
+    assert await queue.async_retry(title="Powtorka") == {"queued": ["Powtorka"]}
+    assert await queue.async_cancel(["Powtorka", "Other"]) == 1
     assert not queue.status()["pending"]
+    assert queue.status()["jobs"][-1]["state"] == "cancelled"
+    assert await queue.async_enqueue(["POWTORKA!"]) == []
+    await queue.async_shutdown()
+
+    restored = queue_module.ActivityImageQueue(ha, engine)
+    await restored.async_setup()
+    assert restored.status()["failed"]["other"] == "Earlier failure"
+    assert await restored.async_enqueue(["Powtorka", "Other"]) == []
+    with pytest.raises(engine_module.GenerationSuppressed, match="explicit retry"):
+        await restored.async_generate_direct("Powtorka")
+    assert not ha.services.calls
+    assert await restored.async_retry(title="Powtorka") == {"queued": ["Powtorka"]}
+    await asyncio.wait_for(restored._worker, 5)
+    assert len(ha.services.calls) == 1
+    assert cache.exact("Powtorka")
+    assert "Powtorka" not in restored.status()["retry_blocked"]
+    assert restored.status()["failed"] == {"other": "Earlier failure"}
+    await restored.async_shutdown()
+
+
 @pytest.mark.asyncio
 async def test_engine_429_retries_provider_three_total_calls_only(ha, configured, monkeypatch):
     """End-to-end fake AI provider: cache and processing happen once after retries."""
@@ -1218,6 +1359,8 @@ async def test_integration_calendar_service_and_platform_lifecycle(ha, monkeypat
 
 @pytest.mark.asyncio
 async def test_existing_png_can_be_linked_without_provider(ha, monkeypatch):
+    from unittest.mock import patch
+
     integration = _load_integration_entrypoint()
     await integration.async_setup(ha, {})
     entry = MockConfigEntry()
@@ -1247,6 +1390,59 @@ async def test_existing_png_can_be_linked_without_provider(ha, monkeypatch):
     assert entry.runtime_data.calendar.images == {
         "Green Waste Collection": "/local/activity_images/existing.png"
     }
+    cache, calendar = entry.runtime_data.cache, entry.runtime_data.calendar
+    url = response["image_url"]
+    link = {"title": "Library alias", "image_url": url}
+    old_images = dict(calendar.images)
+    conflict = integration.MappingConflict("Image mapping changed during lookup; retry lookup")
+    concurrent_link = {**link, "title": "Concurrent alias"}
+    with patch.object(cache, "async_find", side_effect=conflict) as lookup:
+        result = await ha.services.async_call("activity_images", "link_existing_image", concurrent_link)
+        lookup.assert_awaited_once_with("Green Waste Collection", touch=False, prune=False)
+        assert result == {**concurrent_link, "linked": True}
+        assert ha.saved[cache._store.key]["entries"]["concurrent alias"]["image_url"] == url
+        assert calendar.images == old_images
+        assert calendar.display_error and calendar.status()["error"] == calendar.display_error
+        with pytest.raises(integration.MappingConflict):
+            await calendar.async_reconcile()
+    await calendar.async_reconcile(display_only=True)
+    assert calendar.display_error is None
+
+    notifications = []
+    calendar.add_listener(lambda: notifications.append(calendar.status()["error"]))
+
+    async def unwritten(_snapshot):
+        return None
+
+    with monkeypatch.context() as fault:
+        fault.setattr(cache._store, "async_save", unwritten)
+        with pytest.raises(MockHomeAssistantError) as failure:
+            await ha.services.async_call("activity_images", "link_existing_image", link)
+        assert failure.value.translation_key == "local_storage_failed"
+        assert cache.exact("Library alias") is None
+
+    inspection_calls = []
+
+    def unavailable(root):
+        inspection_calls.append(root)
+        raise PermissionError("Temporary image inspection failure")
+
+    with monkeypatch.context() as fault:
+        fault.setitem(type(cache)._async_url_exists.__globals__, "open_root", unavailable)
+        result = await ha.services.async_call("activity_images", "link_existing_image", link)
+        assert inspection_calls
+        assert result == {**link, "linked": True}
+        assert ha.saved[cache_module.STORAGE_KEY]["entries"]["library alias"]["image_url"] == url
+        assert calendar.images == old_images
+        warning = calendar.display_error
+        assert warning and notifications == [warning]
+        assert calendar.status()["complete"]
+        with pytest.raises(PermissionError, match="Temporary image inspection failure"):
+            await calendar.async_reconcile()
+
+    await calendar.async_reconcile(display_only=True)
+    assert calendar.images == old_images
+    assert notifications == [warning, None]
     assert len(ha.services.calls) == 0
     assert file.exists()
     with pytest.raises(sys.modules["homeassistant.exceptions"].HomeAssistantError):

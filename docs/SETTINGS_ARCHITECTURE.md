@@ -78,8 +78,9 @@ and HA shutdown retain the integration's existing lifecycle behavior.
   before committing. A selection awaiting its first successful scan is not
   treated as verified demand.
 
-The wrapper returns the generator's rendered prompt, not a later settings read.
-For a reused library image this is the current rendered request, **not** proven
+For a fresh image the wrapper returns the provider's `revised_prompt` when supplied,
+otherwise the rendered instructions sent to the provider.
+For a reused library image it returns the current rendered request, **not** proven
 historical prompt provenance. No new provenance database is introduced.
 
 ## Prompt and browser safety
@@ -143,18 +144,14 @@ Activity Images does not remove backgrounds or send image bytes to an external p
 ## Verification
 
 ```sh
-python -m pytest -q tests
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -p pytest_asyncio.plugin -q -o asyncio_default_fixture_loop_scope=function tests
 python -m compileall -q custom_components tests
 ruff check custom_components/activity_images tests --select F,E4,E7,E9
 npm ci --ignore-scripts
 npm run check:frontend
 npm run test:frontend
-# Disposable HA 2026.11.0, with local fake providers only:
-python tests/smoke_settings_ha.py
-python tests/smoke_library_ha.py
-python tests/smoke_ha_runtime.py
-python tests/smoke_ai_wrapper_ha.py
-python tests/smoke_calendar_startup_ha.py
+# Disposable HA Core 2026.12.0 / Python 3.14.10, with local fake providers only:
+for script in tests/smoke*.py; do python "$script" || exit 1; done
 ```
 
 `smoke_settings_ha.py` uses real ConfigEntry, ConfigEntries, options-flow

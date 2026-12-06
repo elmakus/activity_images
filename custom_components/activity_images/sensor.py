@@ -61,6 +61,7 @@ class ActivityImagesLibrarySensor(SensorEntity):
             "automatic_generation": self._calendar.auto_generate,
             "last_scan": self._calendar.last_scan,
             "scan_error": self._calendar.last_error,
+            "display_error": self._calendar.display_error,
         }
 
     async def async_added_to_hass(self) -> None:

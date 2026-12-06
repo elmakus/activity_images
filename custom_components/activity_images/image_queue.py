@@ -187,23 +187,30 @@ class ActivityImageQueue:
         # Old queue data may include a pending failed job and a cooldown timestamp.
         # Do not resume any old failed job: no implicit retries after restart.
         previous_pending = len(self._pending)
-        self._pending = [
-            title for title in self._pending
-            if normalize_title(title) not in self._failed
-        ]
+        queued_keys = {normalize_title(title) for title in self._pending} - self._failed.keys()
         self._jobs = [job for job in data.get("jobs", []) if isinstance(job, dict)
                       and job.get("kind") in {"manual", "background"} and isinstance(job.get("id"), str)
                       and isinstance(job.get("title"), str) and job.get("state") in {
                           "pending", "running", "review", "accepted", "discarded", "failed", "cancelled", "interrupted", "completed", "abandoned",
                       }]
+        latest_by_title = {normalize_title(job["title"]): job for job in self._jobs}
         for job in self._jobs:
-            if job["state"] in {"running", "interrupted"} or (job["kind"] == "manual" and job["state"] == "pending"):
+            key = normalize_title(job["title"])
+            if job["state"] in {"running", "interrupted"} or (
+                    job["state"] == "pending" and (job["kind"] == "manual" or key not in queued_keys)):
+                self._retry_blocked.add(key)
+                latest = latest_by_title[key]
+                # An interrupted history row does not own a later explicit retry's queue slot.
+                if (job["kind"] == "background" and job["state"] == "interrupted"
+                        and latest["kind"] == "background" and latest["state"] == "pending"
+                        and latest.get("origin") == "explicit"):
+                    continue
                 self._set_state(job, "interrupted", "Request outcome unknown — explicitly retry after checking Queue & history")
-                self._retry_blocked.add(normalize_title(job["title"]))
-                self._pending = [t for t in self._pending if normalize_title(t) != normalize_title(job["title"])]
+                queued_keys.discard(key)
                 if job["kind"] == "manual":
                     self._touch_manual_block(job["title"], reason="unknown", job_id=job["id"],
                                              deletion_operation_id=(job["deletion"].get("operation_id") if job.get("deletion") else None))
+        self._pending = [title for title in self._pending if normalize_title(title) in queued_keys]
         for title in list(self._pending):
             pending_job = self._background(title)
             if pending_job is None or pending_job.get("origin") not in {"explicit", "calendar"} or (
@@ -464,7 +471,7 @@ class ActivityImageQueue:
                 raise
             finally:
                 async with self._lock:
-                    self._finish_job_locked(job, result, state, error, force=force)
+                    self._finish_job_locked(job, result, state, error)
                     if self.hass.state is not CoreState.stopping:
                         await self._save()
 
@@ -513,12 +520,9 @@ class ActivityImageQueue:
             ]
             removed = original - len(self._pending)
             if removed:
-                # A canceled retry is not an outstanding generation failure.
-                for key in keys:
-                    if self._current is None or normalize_title(self._current) != key:
-                        self._failed.pop(key, None)
                 for key, job in cancelled_manual.items():
                     if self._current is None or normalize_title(self._current) != key:
+                        self._failed.pop(key, None)
                         self._touch_manual_block(job["title"], reason="cancelled", job_id=job["id"],
                                                  deletion_operation_id=(job["deletion"].get("operation_id") if job.get("deletion") else None))
                 await self._save()
@@ -707,13 +711,16 @@ class ActivityImageQueue:
             if len(self._pending) + len(self._direct_tasks) >= MAX_PENDING_JOBS:
                 raise ValueError("Activity Images generation queue is full")
             self._failed.pop(key, None)
-            self._retry_blocked.discard(key)
             if not any(normalize_title(t) == key for t in self._pending) and not await self.engine.cache.async_find(title):
                 self._pending.append(title)
                 job = self._new_job(title, "background")
                 job["origin"] = "explicit"
                 self._jobs.append(job)
                 accepted.append(title)
+                # Retry authorizes this job, not automatic generation if it is cancelled.
+                self._retry_blocked.add(key)
+            else:
+                self._retry_blocked.discard(key)
             await self._save()
         if accepted:
             self._kick()
@@ -845,16 +852,30 @@ class ActivityImageQueue:
                                 else f"{type(exc).__name__}: Generation failed; explicit retry required")
                 _LOGGER.warning("Activity image generation failed (%s)", type(exc).__name__)
             finally:
-                async with self._lock:
-                    self._finish_job_locked(job, result, state, error)
-                    if self._pending and self._pending[0] == title:
-                        self._pending.pop(0)
-                    self._current = None
-                    if self.hass.state is not CoreState.stopping:
-                        await self._save()
+                # Unload can arrive while the saved result is waiting for the queue lock.
+                _, cancelled = await async_drain(self._finish_current(job, result, state, error))
+                if cancelled:
+                    raise asyncio.CancelledError
+
+    async def _finish_current(self, job: Job, result: GenerationResult | None, state: str,
+                              error: str | None) -> None:
+        async with self._lock:
+            self._finish_job_locked(job, result, state, error)
+            if self._pending and self._pending[0] == self._current:
+                self._pending.pop(0)
+            self._current = None
+            if self.hass.state is CoreState.stopping:
+                return
+            try:
+                await self._save()
+            except OSError:
+                if result is None or job.get("deletion"):
+                    raise
+                # Retry only the saved result's checkpoint, never generation.
+                await self._save()
 
     def _finish_job_locked(self, job: Job, result: GenerationResult | None, state: str,
-                           error: str | None, *, force: bool = False) -> None:
+                           error: str | None) -> None:
         """One terminal/review transition for direct and background work."""
         key = normalize_title(job["title"])
         state = self._record_result(job, result, state)
@@ -867,7 +888,7 @@ class ActivityImageQueue:
                                          deletion_operation_id=(job["deletion"].get("operation_id") if job.get("deletion") else None))
         else:
             self._failed.pop(key, None)
-            if force:
+            if state == "completed" and job.get("origin") == "explicit":
                 self._retry_blocked.discard(key)
 
     async def async_supersede_replacements_locked(self, job_ids: list[str]) -> None:

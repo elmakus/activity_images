@@ -26,6 +26,7 @@ The baseline is Activity Images v0.1.0 (`f03ac5589e8ab526c2b66c0a2e271582208addd
 All management commands require an authenticated administrator. Command names start with `activity_images/library/`:
 
 - `list`: optional `query` (max 255), `filter` (`all`, `linked`, `unlinked`, `generated`), `offset` (nonnegative), `limit` (1–96, default 48), and `refresh` (default false). Returns `{items, total, offset, limit, stats, filters}`. Each item has `{id, filename, title, titles, linked, origin, image_url, thumbnail_url}`. Protected relative URLs are for `fetchWithAuth`, not direct image tags. Stats include `images`, `linked`, `unlinked`, `mappings`, `storage_bytes`, and `supported_images: 4000`.
+  Candidate review supplies `exact_title` to return only the inventory image currently mapped to that normalized title, if any.
 - `get`: `image_id`. Returns the item plus `{width, height, format, modified_at, created_at, assets}`. `created_at` is null when unknown. `assets` maps `master`, optional `thumbnail`, and optional `qa` to protected relative URLs.
 - `link`: `image_id`, `title`, optional `replace` (default false). If another exact mapping exists, return a conflict unless replacement was explicitly confirmed. Reconcile the calendar after committing.
 - `unlink`: `image_id`, `title`. Remove only that exact title if it still refers to the selected image. Never delete files or other titles.

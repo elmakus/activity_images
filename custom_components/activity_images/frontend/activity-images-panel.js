@@ -843,10 +843,14 @@
         if (operation.can_abandon) card.append(button("Keep originals…", () => this._abandonDeleteDialog(operation)));
         this._queue.append(card);
       }
-      const represented = new Set(jobs.filter((job) => ACTIVE.has(job.state) || job.state === "failed").flatMap((job) => [job.title, job.key || job.title]));
+      const represented = new Set(jobs.filter((job) => ACTIVE.has(job.state)).flatMap((job) => [job.title, job.key || job.title]));
       if (this._jobs.current && !represented.has(this._jobs.current)) this._queue.append(this._legacyJob(this._jobs.current, "running"));
       for (const title of this._jobs.pending) if (title !== this._jobs.current && !represented.has(title)) this._queue.append(this._legacyJob(title, "pending"));
+      // A failed attempt can share a title with a newer background retry.
+      for (const job of jobs) if (job.state === "failed") represented.add(job.title).add(job.key || job.title);
       for (const [title, error] of Object.entries(this._jobs.failed)) if (!represented.has(title)) this._queue.append(this._legacyJob(title, "failed", error));
+      if (this._jobs.current) represented.add(this._jobs.current);
+      for (const title of this._jobs.pending) represented.add(title);
       for (const title of this._jobs.retry_blocked || []) if (!represented.has(title) && !Object.hasOwn(this._jobs.failed, title)) this._queue.append(this._legacyJob(title, "failed"));
       for (const job of jobs) {
         const card = el("article", undefined, "job");
@@ -939,16 +943,9 @@
       this._image(nextPreview, job.image_url, "New candidate", "dialog");
       this._actions(button("Accept for this title", () => this._mutate("accept", { job_id: job.id }, () => this._dialog.close())), button("Discard candidate", () => this._mutate("discard", { job_id: job.id }, () => this._dialog.close())));
       try {
-        // Resolve the current exact alias, never a fuzzy or filename match.
-        let item;
-        let offset = 0;
-        do {
-          const page = await this._ws("list", { query: job.title, filter: "linked", offset, limit: 96 });
-          if (version !== this._dialogVersion || !this.isConnected) return;
-          item = page.items.find((entry) => entry.titles.includes(job.title));
-          offset += page.limit;
-          if (item || !page.items.length || offset >= page.total) break;
-        } while (true);
+        const page = await this._ws("list", { exact_title: job.title });
+        if (version !== this._dialogVersion || !this.isConnected) return;
+        const item = page.items[0];
         if (item) {
           const preview = el("div", "Loading preview…", "preview");
           old.append(preview);
